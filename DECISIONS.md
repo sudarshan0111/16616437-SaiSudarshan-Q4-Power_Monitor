@@ -2,13 +2,14 @@
 
 ## Top summary — What works / What partly works / What I did not do
 
-### What works (implemented and verified by `pytest`, 14 tests passing, plus browser walkthrough)
+### What works (implemented and verified by `pytest`, 15 tests passing, plus browser walkthrough)
 
 * **Schema + seed** (`cnc_monitor.db`, auto-created): 5 users with PBKDF2-hashed PINs, 12 machines with
   the exact kW thresholds, 13 time-bounded `meter_assignments` (EM-01A…EM-12A plus M05 `EM-05A` until
   10:00 IST 2026-11-10 and `EM-05B` after, with `ct_multiplier`), append-only `raw_packets` (unique
   `packet_id`, **`is_fault`** flag), `ingest_log`, `alerts` (`acknowledged_by` user id, `rca_note`,
-  timestamps), append-only `manual_adjustments` (`user_id`, `reason`).
+  timestamps), append-only `manual_adjustments` (`packet_id`, **`adjusted_kw`**, **`adjusted_kwh`**,
+  `user_id`, `reason`, `created_at`).
 * **Ingest** `POST /ingest` (alias `/api/ingest`; single object or array): UTC / `+05:30` /
   naive-as-IST timestamps, duplicate `packet_id` ignored and logged (including payload mismatch),
   fault classification stored with **`is_fault = 1`** (`kw == -999`, `kwh_total == null`, plus
@@ -18,9 +19,14 @@
 * **Energy & reports**: odometer deltas per meter assignment, reset → new counter value (never
   negative) + `TRIP` alert, pro-rata split at 06:00 / 14:00 / 18:00 / 22:00 IST across tariff and
   shift boundaries, shift C attributed to its start date, idle waste only when both bracketing
-  readings are idle, manual adjustments folded pro-rata into the same buckets, fault counts, zero-fault
-  exclusion. Sample total **6.35 kWh / ₹54.3375**, M09 boundary split 1.415/1.415, M05 **0.00 kWh**
-  with no negative delta.
+  readings are idle, fault counts, zero-fault exclusion. Packet-level manual corrections
+  (`POST /adjustments`: `packet_id`, `adjusted_kw`, `adjusted_kwh`, `user_id`, `reason`) are folded
+  over the raw readings as an effective-reading overlay, so they flow into **every** calculation
+  (totals, ToD buckets, per-shift/cell/machine, idle waste, top wasters, dashboard state, alerts)
+  while `raw_packets` stays untouched; reports expose corrected values plus `raw_*` and
+  `adjustment_*`. `GET /reports/shifts` returns per-shift and per-cell kWh, cost, idle waste
+  (kWh and ₹), fault counts, tariff breakdown and top-3 energy-wasting machines. Sample total
+  **6.35 kWh / ₹54.3375**, M09 boundary split 1.415/1.415, M05 **0.00 kWh** with no negative delta.
 * **Alerts**: episode-based `OVERLOAD` (over rated for **strictly > 10 s**; 8 s startup spikes and
   runs exactly 10 s apart are ignored), `IDLE_LONG` (> 15 min), `TRIP` (odometer reset), `METER_FAULT`
   (fault episodes). `PKT-004` 8-second spike is suppressed and shown as a diagnostic. Deterministic
@@ -28,9 +34,12 @@
   are never deleted; supervisor/maintenance/IT ack via `POST /alerts/{id}/ack` (alias
   `/api/alerts/{id}/ack`) saving `acknowledged_by` (user id) and `rca_note`, manager read-only.
 * **RBAC**: bearer token (and HttpOnly cookie) sessions; 5 users; role checks tested.
-* **UI** at `http://localhost:8080`: login, dashboard with machine cards and threshold bars, alerts
-  with ack + RCA, reports with Day/Week/Shift/Cell filters, top-3 wasters, data quality page, raw log,
-  adjustments ledger form, meter mapping + swap form. No console errors in the browser walkthrough.
+* **UI** at `http://localhost:8080`: login; dashboard with live machine cards (Cutting/Idle/Off +
+  threshold bars), **active-alerts panel with inline RCA input and Acknowledge**, **shift & cell cost
+  snapshot tables** and a **Load sample feed** button; alerts page; reports with Day/Week/Shift/Cell
+  filters and top-3 wasters; data quality page + raw log; packet-correction adjustments ledger
+  (pick a packet, enter `adjusted_kw` / `adjusted_kwh` + reason); meter mapping + swap form. Verified
+  in browser with no console errors after the latest changes.
 * **Docs & artifacts**: `README.md`, `DESIGN.md`, `ASSUMPTIONS.md`, `DECISIONS.md`, `PROMPTS.md`,
   `requirements.txt`, `Dockerfile`, `docker-compose.yml`, `tests/test_invariants.py`,
   `scripts/load_sample.py`, `data/sample_feed.json`.
@@ -58,6 +67,11 @@
 * **Single-process SQLite** (WAL) — appropriate for one Linux box in the electrical room, not for
   multiple app replicas writing concurrently.
 * **Notifications are in-app only** (no SMS/push/e-mail/WhatsApp channel).
+* **Corrections are reading overrides, not interval-level deltas.** A maintenance correction replaces
+  fields of one raw packet (latest non-null value per field wins across multiple rows); an interval's
+  energy therefore changes through the adjacent odometer readings. Report fault counts always reflect
+  raw `is_fault` packets, even if a corrected raw fault becomes effective-valid through an adjustment
+  supplying both `adjusted_kw` and `adjusted_kwh`.
 
 ### What I did not do
 
@@ -160,8 +174,9 @@
 ### ADR-7 — Append-only raw data and ledger enforced in the database
 * **Decision:** SQLite triggers `BEFORE UPDATE` / `BEFORE DELETE` raise on `raw_packets`,
   `ingest_log` and `manual_adjustments`. Duplicates and invalid payloads are logged in `ingest_log`
-  (not in `raw_packets`); manual corrections are additive signed kWh entries with `user_id`, `reason`,
-  `created_at`; mistakes are reversed with a compensating entry.
+  (not in `raw_packets`); manual corrections are packet-level rows `(packet_id, adjusted_kw,
+  adjusted_kwh, user_id, reason, created_at)` folded over raw readings at calculation time; mistakes
+  are reversed with another correction row (append-only).
 * **Alternatives:** Application-level checks only; soft-delete flags; allowing edits with audit
   history table.
 * **Why:** Meenakshi's strict immutability requirement; DB-level triggers hold even if a future code
@@ -207,9 +222,12 @@
 
 ### ADR-11 — Ranking and report shape
 * **Decision:** "Top 3 energy-wasting machines" = top 3 by **idle cost (₹)**, tie-break idle kWh then
-  machine id; only machines with idle waste > 0. Computed per (date, shift) inside the queried range
-  and for the whole queried period (UI week mode = Mon–Sun IST). Per-cell/per-machine tables always
-  list every machine in the filter, zeros included; per-shift lists active buckets.
+  machine id; only machines with idle waste > 0; each carries `rank`. Computed per (date, shift)
+  inside the queried range, per cell (within that cell) and for the whole queried period (UI week
+  mode = Mon–Sun IST). Per-cell/per-machine tables always list every machine in the filter, zeros
+  included; per-shift lists active buckets. `GET /reports/shifts` exposes the dedicated shift/cell
+  view (`kwh`, `cost`, `idle_waste_kwh`, `idle_waste_cost`, `faults`, `by_tariff`, `top_wasters`,
+  `tariffs`, `shift_windows`, `totals`) with `/api/reports/shifts` as an alias.
 * **Alternatives:** Rank by idle kWh only; rank by total kWh; only list top 3 with no per-shift view.
 * **Why:** Waste in rupees is what the Plant Manager acts on; per-shift + weekly views are both asked
   for in the brief. Per-shift cost vs kWh ranking diverges only across tariff boundaries, where cost
@@ -217,16 +235,52 @@
 * **Revisit if:** Stakeholders prefer kWh-based ranking — it is a one-line sort key change.
 
 ### ADR-12 — Gateway-facing unprefixed routes with `/api/*` aliases; explicit `is_fault` column
-* **Decision:** `POST /ingest` and `POST /alerts/{id}/ack` are the documented primary routes;
-  `/api/ingest` and `/api/alerts/{id}/ack` remain as hidden aliases used by the bundled SPA. Fault
-  packets carry `raw_packets.is_fault = 1` (valid packets `0`) in addition to `status`; all analytics
-  filters use `is_fault`. Existing databases are migrated at startup by adding the column, backfilling
-  from `status` with the append-only trigger briefly dropped and immediately recreated.
+* **Decision:** `POST /ingest`, `POST /alerts/{id}/ack`, `GET/POST /adjustments` and
+  `GET /reports/shifts` are the documented primary routes; the `/api/*` variants remain as hidden
+  aliases used by the bundled SPA. Fault packets carry `raw_packets.is_fault = 1` (valid packets `0`)
+  in addition to `status`; raw data-quality analytics filter on `is_fault`. Existing databases are
+  migrated at startup by adding the column, backfilling from `status` with the append-only trigger
+  briefly dropped and immediately recreated.
 * **Alternatives:** Only `/api/*` routes; deriving fault status only from `status`/`kw_raw` in every
   query; recreating the database on schema change (unacceptable once raw packets exist).
-* **Why:** Matches the candidate's interface instruction exactly, keeps the UI working unchanged,
+* **Why:** Matches the candidate's interface instructions exactly, keeps the UI working unchanged,
   makes fault filtering a single indexed boolean predicate, and preserves existing raw data.
 * **Revisit if:** An API gateway prefix is introduced later; then keep one canonical route set.
+
+### ADR-13 — Packet-level corrections as an effective-reading overlay over the immutable raw log
+* **Decision:** `manual_adjustments` stores `(id, packet_id, adjusted_kw, adjusted_kwh, user_id,
+  reason, created_at)` with `packet_id` referencing `raw_packets`; at least one of the two adjusted
+  fields is required, both must be ≥ 0 and finite. `load_readings(apply_adjustments=True)` folds the
+  ledger in insertion order — latest non-null value per field wins — producing effective readings;
+  `load_readings(apply_adjustments=False)` gives the raw readings. `compute_report` builds facts from
+  both sets and reports corrected numbers as primary plus `raw_*` and `adjustment_*` decomposition.
+  Alert candidates, machine status and idle-waste classification use the effective set. Posting a
+  correction re-syncs alerts for the machine mapped to that packet. The `user_id` body field is
+  optional but must match the authenticated maintenance user; the server records the session user.
+* **Alternatives:** Storing corrections as additive signed kWh deltas over a window (the first-cut
+  design); mutating raw rows; requiring a new packet revision to shadow the old one; applying
+  corrections only to reports and not to alerts/state.
+* **Why:** The candidate's follow-up specified this exact payload and required corrections to flow
+  into "all report calculations" without modifying raw data. Overriding the reading itself is the
+  only approach that also keeps odometer deltas on both adjacent intervals, ToD/shift pro-rating,
+  idle waste, top-waster ranks, state and overload detection mutually consistent from one source of
+  truth. Old window-ledger rows cannot be mapped to packets, so migration archives them to
+  `manual_adjustments_legacy` instead of deleting them.
+* **Revisit if:** Maintenance needs interval-level energy-only additions that are independent of any
+  single packet; that could be added as a second row type or a separate ledger table.
+
+### ADR-14 — Dashboard composes all four stakeholder essentials on the landing page
+* **Decision:** In addition to the dedicated tabs, the Dashboard (after the state KPIs) renders an
+  **Active alerts** panel with inline RCA textarea + Acknowledge for permitted roles, and a
+  **Shift & cell cost** snapshot (latest data day) with top-3 waster chips and a link to full reports;
+  the machine status grid (Cutting/Idle/Off) and **Load sample feed** button stay on the same page.
+  Acknowledging from the dashboard calls the same `POST /alerts/{id}/ack` and reloads dashboard data.
+* **Alternatives:** Keeping alerts and shift costs only on separate tabs; iframes; duplicating fetch
+  logic for a separate alerts widget.
+* **Why:** Makes the landing page itself show live status, active alerts with RCA input, shift/cell
+  cost tables and the sample-load button exactly as requested, without removing the deeper tabs.
+* **Revisit if:** The dashboard becomes too dense on small screens — panels already collapse to one
+  column below 1020 px; could turn snapshot into a compact link card on mobile.
 
 ---
 
@@ -236,7 +290,7 @@
    `POST /api/machines/{id}/swap-meter` selected `m2.machine_id` without joining/aliasing a table,
    causing `sqlite3.OperationalError: no such column: m2.machine_id` (HTTP 500).
    **Caught by:** `test_swap_meter_api_conflicts_and_ct_multiplier` failing with the traceback.
-   **Fix:** `SELECT a.*, a.machine_id AS other_machine FROM meter_assignments a …`. Re-run: all tests pass (14/14 today).
+   **Fix:** `SELECT a.*, a.machine_id AS other_machine FROM meter_assignments a …`. Re-run: all tests pass (15/15 today).
 2. **Dashboard polling re-rendered the whole DOM every 15 s even when nothing changed.** While
    clicking through the alerts tab in the browser check, a click landed on a stale element because
    the poll had replaced the page. It could also wipe half-typed text on the dashboard.
@@ -276,6 +330,20 @@
    "Unexpected UTF-8 BOM". **Caught by:** running the script against a commented test feed with
    `--file`. **Fix:** both the script and `/api/sample/load` now read with `utf-8-sig`; the commented
    feed then loaded 3 packets and raised the expected `IDLE_LONG` alert for a 20-minute idle run.
+10. **Migration order bug on legacy databases.** After changing `manual_adjustments` to the
+    packet-correction shape, `SCHEMA_SQL` (which creates an index on `manual_adjustments(packet_id)`)
+    ran before the migration that renames the old table. On a database that still had the window
+    ledger, startup failed with `sqlite3.OperationalError: no such column: packet_id`.
+    **Caught by:** the extended `test_existing_db_migrates_is_fault_column_without_breaking_append_only`
+    test creating a legacy DB. **Fix:** run `_migrate_manual_adjustments(conn)` before
+    `executescript(SCHEMA_SQL)`; legacy rows are archived in `manual_adjustments_legacy`, and the
+    migration test asserts both schemas and the append-only triggers afterwards.
+11. **First-cut ledger shape was a guess that the follow-up corrected.** Before the candidate's third
+    instruction, adjustments were stored as window-based signed kWh deltas (`machine_id, start_utc,
+    end_utc, kwh_delta`). The follow-up specified packet-level corrections `(packet_id, adjusted_kw,
+    adjusted_kwh, user_id, reason)` folded into all report calculations. **Fix:** replaced the ledger
+    schema, API payload, analytics (raw vs effective reading overlay), UI form/table, tests and docs;
+    legacy rows are archived rather than deleted. Re-ran the full suite and browser checks: 15/15 pass.
 
 ---
 

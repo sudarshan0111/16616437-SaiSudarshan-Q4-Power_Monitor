@@ -100,10 +100,30 @@ is implemented explicitly and can be changed without touching the raw data.
 25. **RCA note is optional** on acknowledgement (the brief says an operator "can add" one);
     when provided it is stored verbatim with user and timestamp. Acknowledgement is final — no
     un-ack endpoint.
-26. **Adjustments** are energy-only signed kWh corrections over a time window, used for
-    anything the meter missed or mis-measured. They affect total kWh, ToD cost and
-    per-shift/cell/machine totals; they are not treated as idle waste. Reversal is by a
-    compensating adjustment (append-only). The user and reason are mandatory.
+26. **Manual adjustments are packet-level reading corrections**, stored as
+    `(packet_id, adjusted_kw, adjusted_kwh, user_id, reason, created_at)` in the append-only
+    `manual_adjustments` table; `raw_packets` is never modified. At least one of `adjusted_kw` /
+    `adjusted_kwh` must be supplied (both must be finite and ≥ 0 when given) and values are raw-side
+    primary values, i.e. `ct_multiplier` is applied afterwards just like raw readings.
+    * `adjusted_kwh` is the corrected **cumulative odometer reading** (`kwh_total`) for that packet,
+      so it changes the energy delta of the interval ending at that packet and of the interval
+      starting at it (reset logic applies unchanged). `adjusted_kw` is the corrected power used for
+      machine state, idle-waste classification, top-waster ranking and overload detection.
+    * If several adjustments target the same packet, they are folded in insertion order and the
+      latest non-null value per field wins (a later `adjusted_kw`-only row leaves the previously
+      corrected `adjusted_kwh` in place).
+    * A correction can also rescue a raw fault packet: it becomes effective-valid only when both
+      `adjusted_kw` and `adjusted_kwh` are supplied. Raw fault counts (Data Quality) still reflect
+      the stored raw `is_fault` flag.
+    * Corrections are folded into **all** report calculations (totals, ToD/shift split, per-cell,
+      per-machine, idle waste, `/reports/shifts`), dashboard state and alert detection for the
+      affected machine. Reports expose corrected values as primary plus `raw_*` and `adjustment_*`
+      (effective − raw) for reconciliation.
+    * Reversal is by another correction row (append-only). The user is the authenticated
+      maintenance / it_admin caller; if `user_id` is sent in the body it must equal that caller
+      (otherwise 403). Reason is mandatory and stored verbatim.
+    * Legacy databases with the earlier window-based ledger are migrated at startup by archiving
+      those rows to `manual_adjustments_legacy` (nothing deleted) and creating the new table.
 
 ## Users, auth, deployment
 
@@ -122,7 +142,10 @@ is implemented explicitly and can be changed without touching the raw data.
     named volume). WAL mode; one Uvicorn process. Fine for one plant box / 12 meters.
 31. **Top-3 energy wasters** are ranked by idle cost in ₹ (tie-break idle kWh, then machine
     id); only machines with idle waste > 0 appear. "Per shift" is per (date, shift) bucket
-    inside the queried range; "week" uses the whole queried range (UI defaults Mon–Sun).
+    inside the queried range; `/reports/shifts` also returns the per-cell top 3 (machines within
+    that cell) and the period top 3; "week" uses the whole queried range (UI defaults Mon–Sun).
+    `GET /reports/shifts` defaults to the latest day with telemetry when `from`/`to` are omitted
+    and accepts the same `shift` / `cell` filters as `/api/reports`.
 32. **Suppressed spikes** (over-rated runs shorter than the sustain window) are shown in Data
     Quality as a diagnostic, not as alerts.
 
