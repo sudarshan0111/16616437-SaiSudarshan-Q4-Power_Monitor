@@ -56,7 +56,7 @@ Gateway --HTTP POST /ingest--> [FastAPI, port 8080]
 | `raw_packets` | `packet_id` UNIQUE, `meter_id`, `ts_utc`, `ts_raw`, `kw_raw`, `kwh_total_raw`, `status` (`ok`/`fault`), **`is_fault`** (`1` = fault: `kw == -999` / `kwh_total == null` / missing or non-numeric / negative), `fault_reason`, `received_at`, `raw_json`. **Append-only enforced by SQLite triggers** |
 | `ingest_log` | Every receipt attempt: `outcome` (`accepted`, `duplicate`, `fault`, `invalid`), `detail`, `out_of_order`, `received_at` — append-only |
 | `alerts` | `alert_key` UNIQUE (`TYPE:machine:first_packet_id`), `machine_id`, `type`, `severity`, `started_at_utc`, `ended_at_utc`, `message`, `details_json`, `status`, `acknowledged_by`, `acknowledged_at`, `rca_note` |
-| `manual_adjustments` | Append-only ledger: `machine_id`, `start_utc`, `end_utc`, `kwh_delta`, `reason`, `user_id`, `created_at` |
+| `manual_adjustments` | Append-only packet-correction ledger: `packet_id` (→ `raw_packets.packet_id`), `adjusted_kw`, `adjusted_kwh` (at least one non-null, both ≥ 0), `user_id`, `reason`, `created_at` |
 
 All timestamps are stored in UTC. Plant-local reporting uses IST (fixed `+05:30`, no DST).
 
@@ -139,21 +139,31 @@ existing ack fields (`acknowledged_by`, `acknowledged_at`, `rca_note`) are prese
 unacknowledged alerts that no longer match the recomputed timeline are removed; acknowledged
 alerts are retained as an audit record.
 
-### 4.6 Adjustments ledger
+### 4.6 Manual adjustments ledger (packet-level corrections)
 
-Maintenance / IT admin can append `(machine_id, [start, end), ±kWh, reason)`. The entry stores
-`user_id`, `reason`, `created_at`; it can never be edited or deleted (trigger-enforced) — a
-mistake is reversed with a compensating entry. At report time the signed kWh is allocated over
-`[start, end)` with the same time-pro-rata splitter and priced at each sub-interval's tariff,
-so adjustments land in the right shift/cell/tariff buckets and are shown separately as
-`adjustment_kwh` as well as folded into totals.
+Maintenance / IT admin post `(packet_id, adjusted_kw, adjusted_kwh, user_id, reason)` to
+`POST /adjustments`. The row lands in the append-only `manual_adjustments` table (`user_id` is the
+authenticated maintenance user; the raw packet in `raw_packets` is never modified; UPDATE/DELETE
+are blocked by triggers). At calculation time the ledger is folded over the raw readings: for each
+packet, the latest non-null `adjusted_kw` and latest non-null `adjusted_kwh` become the effective
+reading (`load_readings(apply_adjustments=True)`), with raw values kept in the raw set. This one
+effective-reading overlay automatically flows into **every** calculation: odometer deltas (a
+corrected cumulative `kwh_total` changes the intervals on both sides), ToD/shift pro-rating,
+per-cell/per-machine totals, idle waste and top-3 rankings, dashboard state, and alert candidates
+(overload/idle/trip/fault) for the affected machine. Raw faults become effective-valid only when
+both `adjusted_kw` and `adjusted_kwh` are supplied. Reports show corrected numbers as primary and
+expose `raw_*` and `adjustment_*` (= effective − raw) for reconciliation.
 
-### 4.7 Reports and ranking
+### 4.7 Reports, shifts endpoint and ranking
 
-`GET /api/reports?from=&to=&shift=&cell=` returns totals, ToD breakdown, per-shift (with top-3
-wasters), per-cell, per-machine, top-3 for the whole period (covers "week" when the range is
-Mon–Sun), fault counts and energy adjustments. "Energy-wasting" rank = **idle cost (₹)**,
-tie-broken by idle kWh then machine id; only machines with idle waste > 0 are listed.
+`GET /api/reports` returns totals, ToD breakdown, per-shift (with top-3 wasters), per-cell (with
+top-3 wasters), per-machine, period top-3, fault counts and correction impact. `GET /reports/shifts`
+is the dedicated shift/cell view: per-shift and per-cell total `kwh`, `cost`, idle waste
+(`idle_waste_kwh`/`idle_waste_cost`, also `idle_kwh`/`idle_cost`), `faults`, `by_tariff`, and
+`top_wasters` (top 3 energy-wasting machines, ranked by **idle cost (₹)**, tie-broken by idle kWh
+then machine id; only machines with idle waste > 0; each entry carries `rank`). Energy and cost are
+pro-rated across IST shifts A 06:00–14:00, B 14:00–22:00, C 22:00–06:00 (C attributed to its start
+date) and ToD tariffs Peak 18:00–22:00 ₹10.50, Normal 06:00–18:00 ₹8.00, Off-Peak 22:00–06:00 ₹6.00.
 
 ## 5. API and roles
 
@@ -163,9 +173,10 @@ tie-broken by idle kWh then machine id; only machines with idle waste > 0 are li
 | `POST /ingest` (alias `/api/ingest`) | LAN-open (optional `X-Ingest-Key` when `INGEST_API_KEY` set) | Single packet `{packet_id, meter_id, ts, kw, kwh_total}` or JSON array; returns per-packet outcome |
 | `GET /api/machines` | any user | Latest state, kW, meter, open alerts |
 | `GET /api/alerts`, `POST /alerts/{id}/ack` (alias `/api/alerts/{id}/ack`) | any user / supervisor, maintenance, it_admin | Ack body `{rca_note}`; saves `acknowledged_by` (user id), timestamp and `rca_note` |
-| `GET /api/reports` | any user | Filters `from`, `to`, `shift`, `cell` (IST dates) |
-| `GET /api/quality`, `GET /api/packets` | any user | Fault counts, duplicates, out-of-order, suppressed spikes, raw log |
-| `GET/POST /api/adjustments` | any user / maintenance, it_admin | Append-only ledger |
+| `GET /api/reports` | any user | Filters `from`, `to`, `shift`, `cell` (IST dates); full per-shift/cell/machine payload |
+| `GET /reports/shifts` (alias `/api/reports/shifts`) | any user | Per-shift and per-cell kWh, cost, idle waste (kWh + ₹), faults, tariff breakdown, top 3 energy-wasting machines |
+| `GET /api/quality`, `GET /api/packets` | any user | Fault counts, duplicates, out-of-order, suppressed spikes, raw log (+ effective values / adjustment flags) |
+| `GET /adjustments`, `POST /adjustments` (aliases `/api/adjustments`) | any user / maintenance, it_admin | Packet-level correction ledger: `{packet_id, adjusted_kw?, adjusted_kwh?, user_id?, reason}`; raw untouched; alerts re-synced |
 | `GET /api/assignments`, `POST /api/machines/{id}/swap-meter` | any user / maintenance, it_admin | Time-bounded meter mapping with `ct_multiplier` |
 | `POST /api/sample/load` | LAN-open | Idempotently load bundled sample feed (demo convenience) |
 | `GET /api/health` | – | Liveness |
@@ -176,11 +187,13 @@ Roles: **supervisor** (Ramesh, Anitha) = view + acknowledge with RCA; **maintena
 
 ## 6. Verification
 
-`tests/test_invariants.py` (pytest + FastAPI TestClient, temporary DB; 14 tests) asserts: duplicate
+`tests/test_invariants.py` (pytest + FastAPI TestClient, temporary DB; 15 tests) asserts: duplicate
 suppression, out-of-order UTC interval, fault exclusion + fault count, `is_fault = 1` storage for
-`kw == -999` / `kwh_total == null` (and migration of legacy DBs), unprefixed `POST /ingest` and
-`POST /alerts/{id}/ack` storing user id + `rca_note`, M05 swap with no negative delta, 17:50–18:10
-split (1.415/1.415, ₹26.1775), spike suppression (no overload alert at 8 s or at exactly 10 s;
-alert at 11 s), idle > 15 min alert, reset/trip handling, shift-C date attribution, adjustments
-folding, RBAC (manager cannot ack; supervisor cannot post adjustments), append-only triggers, and
-the exact sample totals (6.35 kWh, ₹54.3375).
+`kw == -999` / `kwh_total == null` (and migration of legacy DBs incl. the old ledger), unprefixed
+`POST /ingest` and `POST /alerts/{id}/ack` storing user id + `rca_note`, M05 swap with no negative
+delta, 17:50–18:10 split (1.415/1.415, ₹26.1775), spike suppression (no overload alert at 8 s or at
+exactly 10 s; alert at 11 s), idle > 15 min alert, reset/trip handling, shift-C date attribution,
+packet-level `POST /adjustments` folding into all reports and `/reports/shifts` (incl. corrections
+changing idle waste, top-waster ranking, machine state and alerts), RBAC (manager cannot ack;
+supervisor cannot post adjustments), append-only triggers, and the exact sample totals
+(6.35 kWh, ₹54.3375 raw before corrections).

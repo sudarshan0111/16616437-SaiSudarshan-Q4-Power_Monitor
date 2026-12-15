@@ -33,6 +33,7 @@ const state = {
   // data
   dash: null,
   dashReport: null,
+  dashAlerts: [],
   machinesList: null,
   openCount: 0,
   alerts: [],
@@ -61,6 +62,24 @@ function fmtKwh(n) {
 function fmtMoney(n) {
   if (n === null || n === undefined || Number.isNaN(Number(n))) return '—';
   return '₹' + Number(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function fmtSignedKwh(n) {
+  if (n === null || n === undefined || Number.isNaN(Number(n))) return '—';
+  return (Number(n) > 0 ? '+' : '') + fmtKwh(n);
+}
+function fmtSignedMoney(n) {
+  if (n === null || n === undefined || Number.isNaN(Number(n))) return '—';
+  const v = Number(n);
+  return (v > 0 ? '+' : v < 0 ? '−' : '') + '₹' + Math.abs(v).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function signedClass(n) {
+  return Number(n) > 0 ? 'delta-pos' : Number(n) < 0 ? 'delta-neg' : 'muted';
+}
+function reasonSigned(rep) {
+  if (!rep) return '—';
+  const v = Number(rep.adjustment_kwh || 0);
+  if (!v) return '0.00 kWh';
+  return fmtSignedKwh(v) + ' kWh';
 }
 function fmtIST(iso, opts = {}) {
   if (!iso) return '—';
@@ -126,6 +145,7 @@ function clearAuth() {
   state.user = null;
   state.dash = null;
   state.dashReport = null;
+  state.dashAlerts = [];
   state.alerts = [];
   state.reportData = null;
   state.quality = null;
@@ -208,10 +228,13 @@ async function loadDashboard(silent = false) {
     const changed = !state.dash
       || JSON.stringify(dash) !== JSON.stringify(state.dash)
       || JSON.stringify(dayReport) !== JSON.stringify(state.dashReport)
-      || openRes.alerts.length !== state.openCount;
+      || JSON.stringify(openRes.alerts) !== JSON.stringify(state.dashAlerts)
+      || openRes.can_ack !== state.canAck;
     state.dash = dash;
     state.machinesList = dash.machines;
     state.dashReport = dayReport;
+    state.dashAlerts = openRes.alerts;
+    state.canAck = openRes.can_ack;
     state.openCount = openRes.alerts.length;
     state.error = null;
     state.loading = false;
@@ -294,8 +317,9 @@ async function loadAdjustments() {
   state.error = null;
   render();
   try {
-    await ensureMachines();
-    state.adjustments = await api('/api/adjustments');
+    const [adj, pk] = await Promise.all([api('/api/adjustments'), api('/api/packets?limit=500')]);
+    state.adjustments = adj;
+    state.packets = pk.packets;
   } catch (e) {
     state.error = e.message;
   }
@@ -478,6 +502,19 @@ function machineCard(m) {
   </article>`;
 }
 
+function dashAlertCard(a) {
+  const meta = TYPE_META[a.type] || { label: a.type, icon: '🔔', cls: '' };
+  const ack = state.canAck
+    ? `<div class="ack-form"><textarea id="rca-${a.id}" rows="2" maxlength="2000" placeholder="RCA note (e.g., operator left coolant pump on during tea break)"></textarea><button class="btn primary" data-action="ack" data-id="${a.id}">Acknowledge &amp; save RCA</button></div>`
+    : `<div class="ack-box locked">Read-only for your role — a supervisor, maintenance engineer or IT admin can acknowledge this alert.</div>`;
+  return `<div class="dash-alert sev-${esc(a.severity)}">
+    <div class="alert-top"><span class="alert-type ${meta.cls}">${meta.icon} ${esc(meta.label)}</span><span class="chip">${esc(a.machine_id)} · Cell ${esc(a.cell || '—')}</span><span class="pill pill-red">Open</span><span class="pill pill-neutral">${esc(a.severity)}</span></div>
+    <p class="alert-msg" style="font-size:13px">${esc(a.message)}</p>
+    <div class="alert-times">Started ${fmtIST(a.started_at_ist, { year: true, seconds: true })} IST <span class="muted">· ${esc(a.alert_key)}</span></div>
+    ${ack}
+  </div>`;
+}
+
 function renderDashboard() {
   const d = state.dash;
   if (!d) return `<div class="empty-card"><b>No dashboard data yet</b>Use Refresh or load the sample feed.</div>`;
@@ -486,7 +523,7 @@ function renderDashboard() {
   const hasData = !!d.latest_data_day;
   const sampleBtn = `<button class="btn sm" data-action="load-sample">Load sample feed</button>`;
   const head = `<div class="page-head">
-    <div><h1>Live Machine Status</h1><p class="sub">Latest valid reading per machine · states from the brief's kW thresholds · ${d.latest_data_at_ist ? 'data as of <b>' + fmtIST(d.latest_data_at_ist, { year: true, seconds: true }) + ' IST</b>' : 'no telemetry yet'} · overload window ≥ ${d.config.overload_sustain_seconds} s · idle alert &gt; ${d.config.idle_alert_minutes} min</p></div>
+    <div><h1>Live Machine Status</h1><p class="sub">Latest valid reading per machine · states from the brief's kW thresholds · ${d.latest_data_at_ist ? 'data as of <b>' + fmtIST(d.latest_data_at_ist, { year: true, seconds: true }) + ' IST</b>' : 'no telemetry yet'} · overload = above rated for &gt; ${d.config.overload_sustain_seconds} s · idle alert &gt; ${d.config.idle_alert_minutes} min</p></div>
     <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost sm" data-action="refresh">↻ Refresh</button>${sampleBtn}</div>
   </div>`;
   if (!hasData) {
@@ -497,10 +534,47 @@ function renderDashboard() {
     <div class="kpi k-amber"><div class="kpi-label">Idle</div><div class="kpi-value">${s.idle}</div><div class="kpi-sub">spindle / coolant on</div></div>
     <div class="kpi k-gray"><div class="kpi-label">Off</div><div class="kpi-value">${s.off}</div><div class="kpi-sub">below off threshold</div></div>
     <div class="kpi ${s.open_alerts > 0 ? 'k-red' : ''}"><div class="kpi-label">Open alerts</div><div class="kpi-value">${s.open_alerts}</div><div class="kpi-sub">${s.open_alerts > 0 ? 'needs acknowledgement + RCA' : 'all clear'}</div></div>
-    <div class="kpi k-teal"><div class="kpi-label">Energy · latest day</div><div class="kpi-value">${rep ? fmtKwh(rep.kwh) : '—'}<small>kWh</small></div><div class="kpi-sub">${fmtISODate(d.latest_data_day)} · incl. adjustments</div></div>
-    <div class="kpi k-violet"><div class="kpi-label">Energy cost · latest day</div><div class="kpi-value">${rep ? fmtMoney(rep.cost) : '—'}</div><div class="kpi-sub">ToD tariff weighted</div></div>
+    <div class="kpi k-teal"><div class="kpi-label">Energy · latest day</div><div class="kpi-value">${rep ? fmtKwh(rep.kwh) : '—'}<small>kWh</small></div><div class="kpi-sub">${fmtISODate(d.latest_data_day)} · raw ${rep ? fmtKwh(rep.raw_kwh) : '—'} · corrections ${reasonSigned(rep)}</div></div>
+    <div class="kpi k-violet"><div class="kpi-label">Energy cost · latest day</div><div class="kpi-value">${rep ? fmtMoney(rep.cost) : '—'}</div><div class="kpi-sub">ToD weighted · raw meters ${rep ? fmtMoney(rep.raw_cost) : '—'}</div></div>
     <div class="kpi k-amber"><div class="kpi-label">Idle waste · latest day</div><div class="kpi-value">${rep ? fmtMoney(rep.idle_cost) : '—'}</div><div class="kpi-sub">${rep ? fmtKwh(rep.idle_kwh) + ' kWh while idle' : ''}</div></div>
   </div>`;
+
+  // Active alerts with inline RCA acknowledgement
+  const openAlerts = state.dashAlerts || [];
+  const alertsPanel = `<div class="card dash-panel">
+    <div class="card-title">🚨 Active alerts <span class="muted" style="font-weight:400">· ${openAlerts.length ? openAlerts.length + ' open — add an RCA note and acknowledge' : 'none open'}</span></div>
+    ${openAlerts.length ? openAlerts.map(dashAlertCard).join('') : `<div class="dash-quiet">✓ No active alerts. Transient spikes under the sustain window never alert; one alert is raised per episode.</div>`}
+  </div>`;
+
+  // Shift & cell cost snapshot for the latest data day
+  const dr = state.dashReport;
+  let snapshot = '';
+  if (dr && dr.by_shift) {
+    const shiftRows = dr.by_shift.map((sr) => `<tr>
+      <td class="nowrap"><b>Shift ${esc(sr.shift)}</b><div class="muted" style="font-size:10.5px">${fmtISODate(sr.date)}</div></td>
+      <td class="num">${fmtKwh(sr.kwh)}</td>
+      <td class="num">${fmtMoney(sr.cost)}</td>
+      <td class="num">${fmtKwh(sr.idle_kwh)} / ${fmtMoney(sr.idle_cost)}</td>
+      <td class="num">${sr.faults}</td>
+      <td>${wChips(sr.top_wasters)}</td>
+    </tr>`).join('');
+    const cellRows = dr.by_cell.map((c) => `<tr>
+      <td><b>${esc(c.cell)}</b></td>
+      <td class="num">${fmtKwh(c.kwh)}</td>
+      <td class="num">${fmtMoney(c.cost)}</td>
+      <td class="num">${fmtKwh(c.idle_kwh)} / ${fmtMoney(c.idle_cost)}</td>
+      <td class="num">${c.faults}</td>
+    </tr>`).join('');
+    snapshot = `<div class="card dash-panel">
+      <div class="card-title">📊 Shift &amp; cell cost · ${fmtISODate(d.latest_data_day)} <button class="btn ghost sm" style="margin-left:auto" data-action="nav" data-tab="reports">Full reports →</button></div>
+      ${dr.by_shift.length ? `<div class="mini-table-title">Per shift (A 06–14 · B 14–22 · C 22–06 IST) — top 3 idle wasters</div>
+      <div class="table-wrap"><table class="mini"><thead><tr><th>Shift</th><th class="num">kWh</th><th class="num">Cost</th><th class="num">Idle kWh / ₹</th><th class="num">Faults</th><th>Top 3 wasters</th></tr></thead><tbody>${shiftRows}</tbody></table></div>` : `<div class="dash-quiet">No metered activity on ${fmtISODate(d.latest_data_day)}.</div>`}
+      <div class="mini-table-title" style="margin-top:12px">Per cell (ToD-weighted)</div>
+      <div class="table-wrap"><table class="mini"><thead><tr><th>Cell</th><th class="num">kWh</th><th class="num">Cost</th><th class="num">Idle kWh / ₹</th><th class="num">Faults</th></tr></thead><tbody>${cellRows}</tbody></table></div>
+    </div>`;
+  }
+  const twoCol = `<div class="dash-two">${alertsPanel}${snapshot}</div>`;
+
   let cellsHtml = '';
   for (const cell of ['C1', 'C2', 'C3']) {
     const list = d.machines.filter((m) => m.cell === cell);
@@ -511,7 +585,7 @@ function renderDashboard() {
       <div class="machine-grid">${list.map(machineCard).join('')}</div>
     </section>`;
   }
-  return head + kpis + cellsHtml;
+  return head + kpis + twoCol + cellsHtml;
 }
 
 /* ------------------------------------------------------------------ alerts */
@@ -609,11 +683,11 @@ function renderReports() {
   const filterBits = [f.shift ? 'Shift ' + f.shift : null, f.cell ? 'Cell ' + f.cell : null].filter(Boolean).join(' · ');
 
   const kpis = `<div class="kpi-grid">
-    <div class="kpi k-teal"><div class="kpi-label">Total energy</div><div class="kpi-value">${fmtKwh(t.kwh)}<small>kWh</small></div><div class="kpi-sub">metered ${fmtKwh(t.metered_kwh)} + adjustments ${fmtKwh(t.adjusted_kwh)}</div></div>
-    <div class="kpi k-violet"><div class="kpi-label">Energy cost</div><div class="kpi-value">${fmtMoney(t.cost)}</div><div class="kpi-sub">Peak / Normal / Off-Peak split</div></div>
+    <div class="kpi k-teal"><div class="kpi-label">Total energy (corrected)</div><div class="kpi-value">${fmtKwh(t.kwh)}<small>kWh</small></div><div class="kpi-sub">raw meters ${fmtKwh(t.raw_kwh)} · corrections ${fmtSignedKwh(t.adjustment_kwh)} kWh</div></div>
+    <div class="kpi k-violet"><div class="kpi-label">Energy cost (corrected)</div><div class="kpi-value">${fmtMoney(t.cost)}</div><div class="kpi-sub">raw meters ${fmtMoney(t.raw_cost)} · corrections ${fmtSignedMoney(t.adjustment_cost)}</div></div>
     <div class="kpi k-amber"><div class="kpi-label">Idle waste</div><div class="kpi-value">${fmtKwh(t.idle_kwh)}<small>kWh</small></div><div class="kpi-sub">${fmtMoney(t.idle_cost)} burned while idle</div></div>
     <div class="kpi ${t.faults > 0 ? 'k-red' : ''}"><div class="kpi-label">Fault packets</div><div class="kpi-value">${t.faults}</div><div class="kpi-sub">excluded from kWh · raw retained</div></div>
-    <div class="kpi k-gray"><div class="kpi-label">Adjustments</div><div class="kpi-value">${fmtKwh(t.adjusted_kwh)}<small>kWh</small></div><div class="kpi-sub">from the manual ledger</div></div>
+    <div class="kpi k-gray"><div class="kpi-label">Correction impact</div><div class="kpi-value ${signedClass(t.adjustment_kwh)}">${fmtSignedKwh(t.adjustment_kwh)}<small>kWh</small></div><div class="kpi-sub">net effect of ledger corrections on cost: ${fmtSignedMoney(t.adjustment_cost)}</div></div>
   </div>`;
 
   const tariffCards = TARIFF_KEYS.map((k) => {
@@ -726,14 +800,14 @@ function renderQuality() {
   q.invalid.forEach((x) => anomalies.push(`<div class="kv-row"><span class="k">${esc(x.packet_id || '—')} · ${esc(x.meter_id || '—')} · invalid @ ${fmtIST(x.received_at_ist, { year: true, seconds: true })} IST</span><span class="v"><span class="flag flag-fault">INVALID</span> ${esc(x.detail)}</span></div>`));
   const anomalyHtml = anomalies.length ? anomalies.join('') : `<div class="muted" style="font-size:12.5px">No duplicates, out-of-order or invalid receipts logged.</div>`;
 
-  const packetRows = state.packets.map((p) => `<tr>
+  const packetRows = state.packets.map((p) => `<tr class="${p.has_adjustment ? 'row-highlight' : ''}">
     <td class="nowrap">${fmtIST(p.ts_ist, { year: true, seconds: true })}<div class="muted mono" style="font-size:10.5px">raw ${esc(p.ts_raw)}</div></td>
     <td><b>${esc(p.packet_id)}</b></td>
     <td>${esc(p.meter_id)} → <b>${esc(p.machine_id || '—')}</b></td>
-    <td class="num">${p.status === 'ok' ? fmtNum(p.kw_actual, 2) : '—'}<div class="muted" style="font-size:10.5px">raw ${p.kw_raw === null ? 'null' : esc(p.kw_raw)}</div></td>
-    <td class="num">${p.kwh_total_raw === null ? 'null' : fmtNum(p.kwh_total_raw, 2)}</td>
-    <td>${p.status === 'ok' ? stateBadge(p.state) : '<span class="flag flag-fault">FAULT</span>'}</td>
-    <td>${p.out_of_order ? '<span class="flag flag-warn">OUT-OF-ORDER</span>' : ''}${p.ct_multiplier !== 1 ? `<span class="flag flag-info">CT ×${esc(p.ct_multiplier)}</span>` : ''}${p.status === 'fault' ? ' ' + esc(p.fault_reason || '') : ''}</td>
+    <td class="num">${p.effective_ok ? fmtNum(p.kw_actual, 2) : '—'}<div class="muted" style="font-size:10.5px">raw ${p.kw_raw === null ? 'null' : esc(p.kw_raw)}${p.adjusted_kw !== null && p.adjusted_kw !== undefined ? ' → adj ' + fmtNum(p.adjusted_kw, 2) : ''}</div></td>
+    <td class="num">${p.kwh_total_raw === null ? 'null' : fmtNum(p.kwh_total_raw, 2)}${p.adjusted_kwh !== null && p.adjusted_kwh !== undefined ? `<div class="muted" style="font-size:10.5px">adj ${fmtNum(p.adjusted_kwh, 2)}</div>` : ''}</td>
+    <td>${p.effective_ok ? stateBadge(p.state) : '<span class="flag flag-fault">FAULT</span>'}</td>
+    <td>${p.has_adjustment ? '<span class="flag flag-info">ADJUSTED</span>' : ''}${p.out_of_order ? '<span class="flag flag-warn">OUT-OF-ORDER</span>' : ''}${p.ct_multiplier !== 1 ? `<span class="flag flag-info">CT ×${esc(p.ct_multiplier)}</span>` : ''}${p.status === 'fault' ? ' ' + esc(p.fault_reason || '') : ''}</td>
   </tr>`).join('');
   const packetSection = state.packets.length
     ? `<div class="table-wrap"><table><thead><tr><th>Event time (IST) / raw ts</th><th>Packet</th><th>Meter → machine</th><th class="num">kW (actual)</th><th class="num">kwh_total</th><th>State / status</th><th>Flags</th></tr></thead><tbody>${packetRows}</tbody></table></div>`
@@ -772,38 +846,58 @@ function machineOptions(selected) {
   return list.map((m) => `<option value="${esc(m.machine_id)}" ${m.machine_id === selected ? 'selected' : ''}>${esc(m.machine_id)} · ${esc(m.machine_type)} (${esc(m.cell)})</option>`).join('');
 }
 
+function packetOptionLabel(p) {
+  const rawKw = p.kw_raw === null || p.kw_raw === undefined ? 'null' : fmtNum(p.kw_raw, 2);
+  const rawKwh = p.kwh_total_raw === null || p.kwh_total_raw === undefined ? 'null' : fmtNum(p.kwh_total_raw, 2);
+  let adj = '';
+  if (p.has_adjustment) {
+    const kwPart = p.adjusted_kw !== null && p.adjusted_kw !== undefined ? `${fmtNum(p.adjusted_kw, 2)} kW` : 'kW unchanged';
+    const kwhPart = p.adjusted_kwh !== null && p.adjusted_kwh !== undefined ? `${fmtNum(p.adjusted_kwh, 2)} kWh` : 'kWh unchanged';
+    adj = ` · corrected → ${kwPart}, ${kwhPart}`;
+  }
+  return `${p.packet_id} · ${p.machine_id || p.meter_id} · ${fmtIST(p.ts_ist, { year: true, seconds: true })} IST · raw ${rawKw} kW / ${rawKwh} kWh${adj}`;
+}
+
 function renderAdjustments() {
   const d = state.adjustments;
   if (!d) return `<div class="empty-card"><b>No ledger data</b></div>`;
-  const form = d.can_adjust
-    ? `<div class="card"><div class="card-title">➕ Append a manual adjustment <span class="muted" style="font-weight:400">(signed kWh over a time window · stored with your user and reason)</span></div>
+  const pkts = (state.packets || []).slice().reverse(); // newest event first in the picker
+  let form;
+  if (d.can_adjust && pkts.length) {
+    const opts = pkts.map((p) => `<option value="${esc(p.packet_id)}">${esc(packetOptionLabel(p))}</option>`).join('');
+    form = `<div class="card"><div class="card-title">✏️ Record a manual correction <span class="muted" style="font-weight:400">(overrides fields of one raw packet at calculation time — the raw packet itself is never modified)</span></div>
         <form id="adj-form" class="form-grid">
-          <label>Machine<select name="machine_id" required>${machineOptions('M01')}</select></label>
-          <label>Start (IST)<input type="datetime-local" name="start" step="1" required></label>
-          <label>End (IST)<input type="datetime-local" name="end" step="1" required></label>
-          <label>kWh delta (+/−)<input type="number" name="kwh_delta" step="0.001" required placeholder="e.g. 2.5 or -1.2"></label>
+          <label class="span-2">Packet to correct<select name="packet_id" required>${opts}</select></label>
+          <label>Adjusted kW (optional)<input type="number" name="adjusted_kw" step="0.0001" min="0" placeholder="blank = keep raw"></label>
+          <label>Adjusted kwh_total (optional)<input type="number" name="adjusted_kwh" step="0.0001" min="0" placeholder="blank = keep raw"></label>
           <label class="span-2">Reason (why)<input type="text" name="reason" maxlength="1000" required placeholder="e.g., meter under-read during voltage dip; verified against portable analyser"></label>
-          <div class="form-actions"><button class="btn primary" type="submit">Append adjustment</button><span class="muted" style="align-self:center;font-size:12px">Times without an offset are treated as IST (+05:30).</span></div>
+          <div class="form-actions"><button class="btn primary" type="submit">Record correction</button><span class="muted" style="align-self:center;font-size:12px">Provide adjusted_kw and/or adjusted_kwh. Corrections are folded into every report total, ToD/shift bucket, idle-waste figure, dashboard state and alert calculation. If several rows target the same packet, the latest value per field wins.</span></div>
         </form>
-      </div>`
-    : `<div class="notice">Read-only for your role (<b>${esc(state.user.role_label)}</b>). Maintenance (Meenakshi) and IT admin (Prakash) can append adjustments; supervisors acknowledge alerts only.</div>`;
+      </div>`;
+  } else if (d.can_adjust) {
+    form = `<div class="notice">No telemetry packets stored yet. Load the sample feed or push packets to <span class="mono">POST /ingest</span> before recording a correction.</div>`;
+  } else {
+    form = `<div class="notice">Read-only for your role (<b>${esc(state.user.role_label)}</b>). Maintenance (Meenakshi) and IT admin (Prakash) can record corrections; supervisors acknowledge alerts only.</div>`;
+  }
+  const fmtVal = (v, unit) => (v === null || v === undefined ? '<span class="muted">—</span>' : fmtNum(v, 2) + ' ' + unit);
   const rows = d.adjustments.map((a) => `<tr>
     <td>#${a.id}</td>
-    <td><b>${esc(a.machine_id)}</b><div class="muted" style="font-size:11px">${esc(a.machine_type)} · ${esc(a.cell)}</div></td>
-    <td class="nowrap">${fmtIST(a.start_ist, { year: true })}<br><span class="muted">→ ${fmtIST(a.end_ist, { year: true })} IST</span></td>
-    <td class="num"><span class="${a.kwh_delta >= 0 ? 'delta-pos' : 'delta-neg'}">${a.kwh_delta >= 0 ? '+' : ''}${fmtKwh(a.kwh_delta)} kWh</span></td>
+    <td><b>${esc(a.packet_id)}</b><div class="muted" style="font-size:11px">${esc(a.machine_id || a.meter_id)}${a.machine_type ? ' · ' + esc(a.machine_type) + ' · ' + esc(a.cell) : ' · ' + esc(a.meter_id)}</div></td>
+    <td class="nowrap">${fmtIST(a.ts_ist, { year: true, seconds: true })} IST</td>
+    <td class="num"><span class="muted">kW</span> ${a.raw_kw === null || a.raw_kw === undefined ? 'null' : fmtNum(a.raw_kw, 2)}<br><span class="muted">kWh</span> ${a.raw_kwh_total === null || a.raw_kwh_total === undefined ? 'null' : fmtNum(a.raw_kwh_total, 2)}</td>
+    <td class="num">kW ${fmtVal(a.adjusted_kw, 'kW')}<br>kWh ${fmtVal(a.adjusted_kwh, 'kWh')}</td>
     <td>${esc(a.reason)}</td>
     <td>${esc(a.user.display_name)}<div class="muted" style="font-size:11px">${fmtIST(a.created_at_ist, { year: true, seconds: true })} IST</div></td>
   </tr>`).join('');
   const table = d.adjustments.length
-    ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Machine</th><th>Window (IST)</th><th class="num">Energy Δ</th><th>Reason (why)</th><th>By (who) / when</th></tr></thead><tbody>${rows}</tbody></table></div>`
-    : `<div class="empty-card"><b>No adjustments yet</b>Manual corrections appear here with who and why. They are folded into the Reports totals and ToD buckets at query time.</div>`;
+    ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Packet / machine</th><th>Event time (IST)</th><th class="num">Raw reading</th><th class="num">Corrected values</th><th>Reason (why)</th><th>By (who) / when</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<div class="empty-card"><b>No corrections yet</b>Manual corrections appear here with who and why. They are folded into every report total, tariff/shift bucket, idle-waste figure and alert calculation with no change to <span class="mono">raw_packets</span>.</div>`;
   return `<div class="page-head">
-    <div><h1>Manual Adjustments Ledger</h1><p class="sub">Raw telemetry is immutable; corrections live here in a separate append-only ledger (no edit / delete — reverse with a compensating entry). Entries are pro-rata split across shift and tariff boundaries when folded into reports.</p></div>
+    <div><h1>Manual Adjustments Ledger</h1><p class="sub">Raw telemetry is immutable. A correction is stored separately as (packet_id, adjusted_kw, adjusted_kwh, user_id, reason) in the append-only <span class="mono">manual_adjustments</span> ledger (no edit / delete — reverse with a compensating entry).</p></div>
     <button class="btn ghost sm" data-action="refresh">↻ Refresh</button>
   </div>
   ${form}
-  <div class="section"><div class="section-head"><h2>Ledger entries</h2><span class="side">${d.adjustments.length} entr${d.adjustments.length === 1 ? 'y' : 'ies'} · net ${d.total_kwh_delta >= 0 ? '+' : ''}${fmtKwh(d.total_kwh_delta)} kWh</span></div>${table}</div>`;
+  <div class="section"><div class="section-head"><h2>Ledger entries</h2><span class="side">${d.count} entr${d.count === 1 ? 'y' : 'ies'} · append-only</span></div>${table}</div>`;
 }
 
 /* ------------------------------------------------------------------ meter mapping */
@@ -871,9 +965,13 @@ async function ackAlert(btn) {
   const note = ta ? ta.value.trim() : '';
   btn.disabled = true;
   try {
-    const res = await api(`/api/alerts/${id}/ack`, { method: 'POST', body: { rca_note: note } });
+    const res = await api(`/alerts/${id}/ack`, { method: 'POST', body: { rca_note: note } });
     toast(`Alert acknowledged by ${res.acknowledged_by ? res.acknowledged_by.display_name : 'you'} — RCA note saved.`, 'ok');
-    await loadAlerts();
+    state.dash = null;
+    state.dashReport = null;
+    state.dashAlerts = [];
+    if (state.tab === 'dashboard') await loadDashboard();
+    else await loadAlerts();
   } catch (e) {
     btn.disabled = false;
     toast(e.message, 'error');
@@ -882,20 +980,25 @@ async function ackAlert(btn) {
 
 async function submitAdjustment(form) {
   const fd = new FormData(form);
-  const payload = {
-    machine_id: fd.get('machine_id'),
-    start: fd.get('start'),
-    end: fd.get('end'),
-    kwh_delta: Number(fd.get('kwh_delta')),
-    reason: (fd.get('reason') || '').trim(),
-  };
-  if (!payload.start || !payload.end) throw new Error('Start and end (IST) are required.');
+  const payload = { packet_id: fd.get('packet_id'), reason: (fd.get('reason') || '').trim() };
+  const kwRaw = (fd.get('adjusted_kw') || '').toString().trim();
+  const kwhRaw = (fd.get('adjusted_kwh') || '').toString().trim();
+  if (kwRaw !== '') payload.adjusted_kw = Number(kwRaw);
+  if (kwhRaw !== '') payload.adjusted_kwh = Number(kwhRaw);
+  if (!payload.packet_id) throw new Error('Choose a packet to correct.');
+  if (payload.adjusted_kw === undefined && payload.adjusted_kwh === undefined) throw new Error('Enter adjusted_kw and/or adjusted_kwh.');
+  if (payload.adjusted_kw !== undefined && (!Number.isFinite(payload.adjusted_kw) || payload.adjusted_kw < 0)) throw new Error('Adjusted kW must be a number >= 0.');
+  if (payload.adjusted_kwh !== undefined && (!Number.isFinite(payload.adjusted_kwh) || payload.adjusted_kwh < 0)) throw new Error('Adjusted kwh_total must be a number >= 0.');
   if (!payload.reason) throw new Error('Reason is required (why the correction was made).');
-  if (!Number.isFinite(payload.kwh_delta) || payload.kwh_delta === 0) throw new Error('kWh delta must be a non-zero number.');
-  const res = await api('/api/adjustments', { method: 'POST', body: payload });
-  toast(`Adjustment #${res.id} appended for ${res.machine_id}: ${res.kwh_delta >= 0 ? '+' : ''}${res.kwh_delta} kWh by ${res.user.display_name}. Folded into reports.`, 'ok');
+  const res = await api('/adjustments', { method: 'POST', body: payload });
+  const bits = [];
+  if (res.adjusted_kw !== null && res.adjusted_kw !== undefined) bits.push(`kW → ${res.adjusted_kw}`);
+  if (res.adjusted_kwh !== null && res.adjusted_kwh !== undefined) bits.push(`kwh_total → ${res.adjusted_kwh}`);
+  toast(`Correction #${res.id} saved for ${res.packet_id} (${bits.join(', ')}) by ${res.user.display_name}. Folded into reports and alerts.`, 'ok');
   state.reportData = null;
   state.dash = null;
+  state.dashReport = null;
+  state.dashAlerts = [];
   await loadAdjustments();
 }
 
@@ -916,6 +1019,8 @@ async function submitSwap(form) {
   toast(`${a.machine_id}: ${a.meter_id} mapped from ${fmtIST(a.valid_from_ist, { year: true })} IST (closed ${res.closed_assignment_ids.length} prior mapping${res.closed_assignment_ids.length === 1 ? '' : 's'}); alerts re-synced.`, 'ok');
   state.reportData = null;
   state.dash = null;
+  state.dashReport = null;
+  state.dashAlerts = [];
   await loadMapping();
 }
 

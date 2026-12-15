@@ -106,11 +106,11 @@ curl -s "http://localhost:8080/api/reports?from=2026-11-10&to=2026-11-10" -H "Au
 
 | Tab | What you see |
 |---|---|
-| **Dashboard** | Live per-machine state **Cutting / Idle / Off** (with kW vs dual thresholds bar, meter, last reading time, idle duration, open alerts) grouped by Cell C1/C2/C3, plus latest-day kWh, cost, idle waste and open-alert KPIs. Polls every 15 s and only re-renders when data changed. |
+| **Dashboard** | Live per-machine state **Cutting / Idle / Off** (kW vs dual thresholds bar, meter, last reading time, idle duration, open alerts) grouped by Cell C1/C2/C3; KPI cards; **Active alerts panel with inline RCA note + Acknowledge**; **shift & cell cost snapshot** for the latest data day (kWh, ₹, idle waste, faults, top-3 wasters); and the **Load sample feed** button. Polls every 15 s and only re-renders when data changed. |
 | **Alerts** | Episode alerts: `OVERLOAD` (above rated max for **strictly > 10 s**; 8 s startup spikes are ignored), `IDLE_LONG` (> 15 min idle), `TRIP` (odometer reset), `METER_FAULT`. Supervisors/maintenance/IT can **Acknowledge** with an RCA note; who/when/note are saved permanently. Filter Open / Acknowledged / All. |
-| **Reports** | Date / Day or Week (Mon–Sun) / Shift / Cell filters. Total kWh, cost, idle waste (kWh + ₹), faults, adjustments; **Peak / Normal / Off-Peak** breakdown; **Top 3 energy-wasting machines** for the period/week and per shift; per-shift, per-cell and per-machine tables. |
-| **Data Quality** | Unique vs received packets, faults (raw retained, excluded from kWh), duplicates, out-of-order arrivals, **suppressed transient spikes**, odometer resets, raw packet log with flags, meter health. |
-| **Adjustments** | Append-only manual corrections ledger (± kWh, window, reason, who, when) and an append form for maintenance/IT. Folded into reports and ToD buckets. |
+| **Reports** | Date / Day or Week (Mon–Sun) / Shift / Cell filters. Total kWh, cost, idle waste (kWh + ₹), faults, correction impact; raw-meter vs corrected decomposition; **Peak / Normal / Off-Peak** breakdown; **Top 3 energy-wasting machines** for the period/week and per shift; per-shift, per-cell and per-machine tables. |
+| **Data Quality** | Unique vs received packets, faults (raw retained, excluded from kWh), duplicates, out-of-order arrivals, **suppressed transient spikes**, odometer resets, raw packet log with flags (incl. `ADJUSTED`), meter health. |
+| **Adjustments** | Packet-level manual corrections: pick a packet, enter `adjusted_kw` and/or `adjusted_kwh` and a reason; append-only ledger shows raw vs corrected values with who/when. Maintenance/IT only. Folded into every report, ToD/shift bucket, idle-waste figure, dashboard state and alert calculation — `raw_packets` is never modified. |
 | **Meter Mapping** | Time-bounded `meter_assignments` incl. M05 `EM-05A → EM-05B` at 10:00 IST on 2026-11-10, `ct_multiplier`, and a swap form for maintenance/IT (closes the old mapping, opens the new one, prevents conflicts). |
 
 API docs (Swagger UI) are at `/docs`.
@@ -149,6 +149,51 @@ M09 boundary split (`PKT-016` 17:50, 400.00 → `PKT-017` 18:10, 402.83, Δ = 2.
 Everything listed above is asserted by `tests/test_invariants.py` (plus reset/trip, idle > 15 min,
 sustained overload, week/shift-C attribution, adjustment folding, RBAC, append-only triggers).
 
+### Manual corrections (packet-level) and how they fold in
+
+Maintenance / IT admin post `{packet_id, adjusted_kw, adjusted_kwh, user_id, reason}` to
+**`POST /adjustments`** (alias `/api/adjustments`). The raw packet stays immutable; the correction is
+appended to `manual_adjustments`. At calculation time the corrected fields override the raw reading
+(cumulative `kwh_total` → fixes the odometer delta on both adjacent intervals; `kw` → fixes state,
+idle waste and overload detection). If several corrections target the same packet, the latest value
+per field wins.
+
+Example on the sample feed — correcting `PKT-017` to `adjusted_kw: 9.0`, `adjusted_kwh: 403.83`
+(raw was 8.6 kW / 402.83 kWh) changes the M09 17:50→18:10 interval from 2.83 to 3.83 kWh. The extra
+1.0 kWh is split pro-rata: +0.5 kWh Normal (₹4.00) and +0.5 kWh Peak (₹5.25):
+
+| Metric | Raw meters | Corrected (folded) | Correction impact |
+|---|---|---|---|
+| Total energy | 6.35 kWh | **7.35 kWh** | +1.00 kWh |
+| Total cost | ₹54.3375 | **₹63.5875** | +₹9.25 |
+| Shift B (M09, C3) | 2.83 kWh / ₹26.1775 | **3.83 kWh / ₹35.4275** | +1.00 kWh / +₹9.25 |
+| Normal / Peak | 4.935 / 1.415 kWh | **5.435 / 1.915 kWh** | +0.5 / +0.5 kWh |
+
+`/api/reports` returns `kwh`, `cost`, `idle_kwh`, `idle_cost`, `by_tariff` (corrected, folded) plus
+`raw_kwh`, `raw_cost`, `adjustment_kwh`, `adjustment_cost` for reconciliation. The same effective
+reading set drives dashboards, idle waste, top wasters, overload/idle/trip alerts and `/reports/shifts`.
+
+### `GET /reports/shifts`
+
+Dedicated shift/cell endpoint (filters: `from`, `to`, `shift`, `cell`; defaults to the latest data
+day). It returns:
+
+* `tariffs` — Peak 18:00–22:00 ₹10.50, Normal 06:00–18:00 ₹8.00, Off-Peak 22:00–06:00 ₹6.00;
+  `shift_windows` — A 06:00–14:00, B 14:00–22:00, C 22:00–06:00 (C attributed to its start date)
+* `totals` — `kwh`, `cost`, `idle_waste_kwh`, `idle_waste_cost`, `faults`, `raw_kwh`, `adjustment_kwh`, …
+* `by_shift[]` — per (date, shift): `kwh`, `cost`, `idle_kwh` / `idle_waste_kwh`, `idle_cost` /
+  `idle_waste_cost`, `faults`, `by_tariff`, and `top_wasters` (up to 3 machines ranked by idle cost)
+* `by_cell[]` — per cell C1/C2/C3: the same fields incl. `top_wasters` within the cell
+* `top_wasters_period` — top 3 across the whole queried range
+
+```bash
+curl -s "http://localhost:8080/reports/shifts?from=2026-11-10&to=2026-11-10" -H "Authorization: Bearer $TOKEN"
+```
+
+Sample output highlights: Shift A `3.52 kWh / ₹28.16 / 1 fault / no idle waste / top_wasters []`;
+Shift B `2.83 kWh / ₹26.1775`; cells C1 `1.62 / ₹12.96`, C2 `1.90 / ₹15.20 / 1 fault`, C3
+`2.83 / ₹26.1775`. (Shift B becomes `3.83 kWh / ₹35.4275` after the example correction above.)
+
 ---
 
 ## 5. Key API endpoints
@@ -161,9 +206,10 @@ sustained overload, week/shift-C attribution, adjustment folding, RBAC, append-o
 | `GET /api/machines` | any user | Latest state/kW/meter/alerts per machine + summary + latest data day |
 | `GET /api/alerts?status=open\|acknowledged\|all&type=&machine_id=` | any user | List alerts with ack + RCA |
 | `POST /alerts/{id}/ack` (alias `/api/alerts/{id}/ack`) | supervisor, maintenance, it_admin | Body `{"rca_note": "..."}`; saves `acknowledged_by` (user id), timestamp and `rca_note`; second ack → 409 |
-| `GET /api/reports?from=&to=&shift=&cell=` | any user | Totals, ToD breakdown, per-shift (top 3 wasters each), per-cell, per-machine, period top 3, fault counts, adjustments |
-| `GET /api/quality` · `GET /api/packets?status=&limit=` | any user | Data quality diagnostics + raw packet log |
-| `GET /api/adjustments` · `POST /api/adjustments` | any user / maintenance, it_admin | Append-only correction ledger (machine_id, start, end, kwh_delta, reason) |
+| `GET /api/reports?from=&to=&shift=&cell=` | any user | Totals, ToD breakdown, per-shift (top 3 wasters each), per-cell (top 3 wasters each), per-machine, period top 3, fault counts, correction impact |
+| `GET /reports/shifts?from=&to=&shift=&cell=` (alias `/api/reports/shifts`) | any user | Pro-rated IST shifts × ToD tariffs: per-shift and per-cell `kwh`, `cost`, `idle_waste_kwh`/`idle_waste_cost`, `faults`, `by_tariff`, `top_wasters` (top 3 energy-wasting machines), `tariffs`, `shift_windows` |
+| `GET /api/quality` · `GET /api/packets?status=&limit=` | any user | Data quality diagnostics + raw packet log (with effective/raw values and adjustment flags) |
+| `GET /adjustments` · `POST /adjustments` (aliases `/api/adjustments`) | any user / maintenance, it_admin | Packet-level manual corrections ledger. POST body `{packet_id, adjusted_kw?, adjusted_kwh?, user_id?, reason}` — at least one of `adjusted_kw` / `adjusted_kwh`; `user_id` must match the authenticated user (server records it); returns 201 with raw vs corrected values; raw packet untouched; alerts re-synced for the affected machine |
 | `GET /api/assignments` · `POST /api/machines/{id}/swap-meter` | any user / maintenance, it_admin | Time-bounded meter mapping + CT multiplier; closes old, opens new, 409 on meter conflict |
 | `GET /api/health` | – | Liveness |
 
@@ -175,10 +221,15 @@ curl -s -X POST http://localhost:8080/alerts/1/ack \
   -H "Authorization: Bearer $RAMESH_TOKEN" -H 'Content-Type: application/json' \
   -d '{"rca_note":"operator left coolant pump on during tea break"}'
 
-# Append a correction as Meenakshi (+2 kWh over the 17:50–18:10 window on M09)
-curl -s -X POST http://localhost:8080/api/adjustments \
+# Record a packet-level correction as Meenakshi (maintenance, user_id 3):
+# PKT-017 was under-read; corrected kW 9.0 and kwh_total 403.83 (raw 8.6 / 402.83 stay untouched)
+curl -s -X POST http://localhost:8080/adjustments \
   -H "Authorization: Bearer $MEENAKSHI_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"machine_id":"M09","start":"2026-11-10T17:50:00+05:30","end":"2026-11-10T18:10:00+05:30","kwh_delta":2.0,"reason":"Meter under-read during voltage dip; verified with portable analyser"}'
+  -d '{"packet_id":"PKT-017","adjusted_kw":9.0,"adjusted_kwh":403.83,"user_id":3,"reason":"Meter under-read during voltage dip; verified with portable analyser"}'
+
+# Per-shift and per-cell shift/cost/idle-waste/top-3 report for the sample day
+curl -s "http://localhost:8080/reports/shifts?from=2026-11-10&to=2026-11-10" \
+  -H "Authorization: Bearer $KAVITHA_TOKEN"
 
 # Swap M05 to a new meter from 11:00 IST with a CT multiplier (as Meenakshi)
 curl -s -X POST http://localhost:8080/api/machines/M05/swap-meter \
@@ -208,19 +259,22 @@ the report defaults to the latest day that has telemetry.
 python -m pytest -q
 ```
 
-14 tests in `tests/test_invariants.py` run against a fresh temporary SQLite DB each and cover:
+15 tests in `tests/test_invariants.py` run against a fresh temporary SQLite DB each and cover:
 seed data (users, 12 machines with exact thresholds, 13 assignments incl. M05 swap + `ct_multiplier`);
 sample totals and idempotent reload; duplicate + out-of-order UTC ordering + fault exclusion;
 append-only DB triggers on `raw_packets`, `ingest_log` and `manual_adjustments`; meter-swap isolation
 and odometer reset (never negative, `TRIP` alert); ToD/shift boundary split, shift-C attribution and
 filters; spike suppression at 8 s and at exactly 10 s vs sustained overload at 11 s and 65 s + ack/RCA
 persistence on alert extension; idle threshold (> 15 min, not = 15) and idle-waste accounting;
-adjustments folding + RBAC + validation; alert ack RBAC and auth; swap-meter API incl. conflicts and
-CT multiplier; ingest validation, faults, unmapped meters and naive-timestamp handling; duplicate
-`packet_id` with differing payload; unprefixed `POST /ingest` (single + array) and
-`POST /alerts/{id}/ack` saving `user_id` + `rca_note`; `is_fault = 1` storage for `kw == -999` /
-`kwh_total == null` with exclusion from energy; migration of a legacy DB to add `is_fault` while
-keeping append-only triggers.
+packet-level `POST /adjustments` folding into totals, ToD buckets, per-shift/cell/machine tables and
+`/reports/shifts`, latest-per-field wins, raw packet immutability, validation + RBAC; corrections
+changing idle-waste, top-waster ranking, machine state and `IDLE_LONG` alerts; alert ack RBAC and
+auth; swap-meter API incl. conflicts and CT multiplier; ingest validation, faults, unmapped meters
+and naive-timestamp handling; duplicate `packet_id` with differing payload; unprefixed `POST /ingest`
+(single + array) and `POST /alerts/{id}/ack` saving `user_id` + `rca_note`; `is_fault = 1` storage for
+`kw == -999` / `kwh_total == null` with exclusion from energy; migration of a legacy DB (adds
+`is_fault`, archives the old window ledger, creates the packet-correction ledger) while keeping
+append-only triggers.
 
 ---
 
@@ -238,7 +292,7 @@ app/
   static/       index.html · styles.css · app.js (SPA, no build step)
 data/sample_feed.json     clean JSON of the brief's sample feed
 scripts/load_sample.py    HTTP loader for the sample or any JSON feed file
-tests/test_invariants.py  pytest suite (14 tests)
+tests/test_invariants.py  pytest suite (15 tests)
 DESIGN.md · ASSUMPTIONS.md · DECISIONS.md · PROMPTS.md
 requirements.txt · Dockerfile · docker-compose.yml · .gitignore
 ```
