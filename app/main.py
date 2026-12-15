@@ -489,7 +489,7 @@ def swap_meter(machine_id: str, body: SwapMeterBody, user: dict = Depends(requir
         with conn:
             # Conflict: the new meter already has an assignment for another machine overlapping [eff, inf)
             conflict = conn.execute(
-                """SELECT a.*, m2.machine_id AS other_machine FROM meter_assignments a
+                """SELECT a.*, a.machine_id AS other_machine FROM meter_assignments a
                    WHERE a.meter_id = ? AND a.machine_id != ?
                      AND (a.valid_to_utc IS NULL OR a.valid_to_utc > ?)
                    LIMIT 1""",
