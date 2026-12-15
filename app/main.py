@@ -132,7 +132,8 @@ def me(user: dict = Depends(get_current_user)):
 
 
 # --------------------------------------------------------------------------- ingest
-@app.post("/api/ingest")
+@app.post("/ingest")
+@app.post("/api/ingest", include_in_schema=False)
 async def ingest(request: Request, _: None = Depends(check_ingest_key)):
     try:
         body = await request.json()
@@ -213,7 +214,8 @@ def alerts(
         conn.close()
 
 
-@app.post("/api/alerts/{alert_id}/ack")
+@app.post("/alerts/{alert_id}/ack")
+@app.post("/api/alerts/{alert_id}/ack", include_in_schema=False)
 def ack_alert(alert_id: int, body: AckBody, user: dict = Depends(require_roles(*ACK_ROLES))):
     note = (body.rca_note or "").strip() or None
     if note and len(note) > 2000:

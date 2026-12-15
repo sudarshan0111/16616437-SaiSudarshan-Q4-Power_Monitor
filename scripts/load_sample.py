@@ -41,7 +41,7 @@ def post_json(url: str, payload=None, headers: dict | None = None) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://localhost:8080", help="Base URL of the monitor")
-    parser.add_argument("--file", help="Optional JSON feed file to POST to /api/ingest (with // comments stripped)")
+    parser.add_argument("--file", help="Optional JSON feed file to POST to /ingest (with // comments stripped)")
     parser.add_argument("--ingest-key", default="", help="Value for X-Ingest-Key when INGEST_API_KEY is configured")
     args = parser.parse_args()
 
@@ -70,7 +70,7 @@ def main() -> None:
                     break
             cleaned_lines.append(line[:cut])
         feed = json.loads("\n".join(cleaned_lines))
-        result = post_json(base + "/api/ingest", feed, headers)
+        result = post_json(base + "/ingest", feed, headers)
     else:
         result = post_json(base + "/api/sample/load", None, headers)
 

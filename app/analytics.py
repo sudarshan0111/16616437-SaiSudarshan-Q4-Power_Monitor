@@ -55,6 +55,7 @@ class Reading:
     ts_raw: str = ""
     raw_json: str = ""
     received_at: str = ""
+    is_fault: int = 0  # mirrors raw_packets.is_fault (1 = fault, excluded from energy math)
 
     @property
     def kw(self) -> float | None:
@@ -99,6 +100,8 @@ def load_readings(conn, assignments: list[dict] | None = None) -> list[Reading]:
     for r in rows:
         ts = parse_stored(r["ts_utc"])
         a = resolve_assignment(assignments, r["meter_id"], ts)
+        row_keys = r.keys()
+        is_fault = int(r["is_fault"]) if "is_fault" in row_keys and r["is_fault"] is not None else (1 if r["status"] == "fault" else 0)
         readings.append(
             Reading(
                 packet_id=r["packet_id"],
@@ -108,12 +111,13 @@ def load_readings(conn, assignments: list[dict] | None = None) -> list[Reading]:
                 ts=ts,
                 kw_raw=r["kw_raw"],
                 kwh_raw=r["kwh_total_raw"],
-                status=r["status"],
+                status="fault" if is_fault else "ok",
                 fault_reason=r["fault_reason"],
                 ct_multiplier=a["ct_multiplier"] if a else 1.0,
                 ts_raw=r["ts_raw"],
                 raw_json=r["raw_json"],
                 received_at=r["received_at"],
+                is_fault=is_fault,
             )
         )
     return readings
@@ -434,7 +438,9 @@ def _overload_candidates(mid: str, m: dict, valid: list[Reading]) -> list[dict]:
         runs.append(cur)
     for run in runs:
         span = (run[-1].ts - run[0].ts).total_seconds()
-        if len(run) < 2 or span + 1e-9 < sustain:
+        # Sustained means STRICTLY longer than the threshold (default 10 s): an 8 s startup spike,
+        # or a run whose first and last over-rated readings are exactly 10 s apart, never alerts.
+        if len(run) < 2 or span <= sustain + 1e-9:
             continue
         max_kw = max(r.kw for r in run)
         first, last = run[0], run[-1]
@@ -820,7 +826,7 @@ def _suppressed_spikes(machines: dict, readings: list[Reading]) -> list[dict]:
                 run.append(valid[i])
                 i += 1
             span = (run[-1].ts - run[0].ts).total_seconds()
-            if len(run) >= 2 and span + 1e-9 >= sustain:
+            if len(run) >= 2 and span > sustain + 1e-9:
                 continue  # promoted to a real OVERLOAD alert
             nxt = valid[i] if i < n else None
             gap = (nxt.ts - run[0].ts).total_seconds() if nxt else None
@@ -840,9 +846,9 @@ def _suppressed_spikes(machines: dict, readings: list[Reading]) -> list[dict]:
                     "sustain_threshold_seconds": sustain,
                     "reason": (
                         f"Single over-rated sample; next reading {gap:.0f} s later is needed to confirm "
-                        f"sustainment (threshold {sustain} s)."
+                        f"sustainment (must exceed {sustain} s)."
                         if len(run) == 1 and gap is not None
-                        else f"Over-rated for {span:.0f} s only (< {sustain} s sustain threshold)."
+                        else f"Over-rated for {span:.0f} s only (not longer than the {sustain} s sustain window)."
                     ),
                 }
             )
@@ -1007,6 +1013,7 @@ def list_packets(conn, status_filter: str | None = None, limit: int = 200) -> li
                 "kwh_total_raw": r.kwh_raw,
                 "ct_multiplier": r.ct_multiplier,
                 "status": r.status,
+                "is_fault": bool(r.is_fault),
                 "fault_reason": r.fault_reason,
                 "state": machine_state(r.kw, m) if (m and r.status == "ok") else None,
                 "out_of_order": ooo.get(r.packet_id, False),

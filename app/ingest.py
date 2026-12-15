@@ -142,8 +142,8 @@ def ingest_payloads(conn: sqlite3.Connection, items: list) -> dict:
             try:
                 conn.execute(
                     """INSERT INTO raw_packets (packet_id, meter_id, ts_utc, ts_raw, kw_raw, kwh_total_raw,
-                       status, fault_reason, received_at, raw_json)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                       status, is_fault, fault_reason, received_at, raw_json)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         packet_id,
                         meter_id,
@@ -152,6 +152,7 @@ def ingest_payloads(conn: sqlite3.Connection, items: list) -> dict:
                         float(kw) if _is_number(kw) else None,
                         float(kwh) if _is_number(kwh) else None,
                         status,
+                        1 if status == "fault" else 0,
                         reason,
                         received_at,
                         raw_json,

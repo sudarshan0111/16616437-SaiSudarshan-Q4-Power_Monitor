@@ -47,11 +47,13 @@ is implemented explicitly and can be changed without touching the raw data.
 
 ## Faults, duplicates, bad input
 
-13. **Fault definition:** a packet is a *fault* if `kw` is missing / non-numeric / `≤ -999`
-    (covers the `-999` sentinel) or `kwh_total` is missing / non-numeric. Fault packets are
-    stored in `raw_packets` with `status='fault'` and a reason, excluded from all energy,
-    peak-demand, cost and state calculations, counted in fault counts, and raise/join a
-    `METER_FAULT` alert for the machine mapped at that timestamp.
+13. **Fault definition:** a packet is a *fault* if `kw == -999` (sentinel; any `kw ≤ -999`),
+    `kwh_total == null`, or `kw`/`kwh_total` is missing, non-numeric or negative. Fault packets
+    are stored in `raw_packets` with `status = 'fault'`, **`is_fault = 1`** and a reason (valid
+    packets get `is_fault = 0`). They are excluded from all energy, peak-demand, cost and state
+    calculations, counted in fault counts, and raise/join a `METER_FAULT` alert for the machine
+    mapped at that timestamp. Only the derived `is_fault` calculation ignores them — they are
+    never deleted.
 14. **Structurally invalid payloads** (not an object, missing/non-string `packet_id` or
     `meter_id`, unparseable timestamp) are rejected per-packet and logged in `ingest_log` with
     `outcome='invalid'`; they are not inserted into `raw_packets` (there is no usable reading).
@@ -74,11 +76,13 @@ is implemented explicitly and can be changed without touching the raw data.
 19. **Idle waste** counts only sub-intervals where both the starting and ending valid readings
     are Idle. Transition intervals (idle → cutting / idle → off) are not counted as waste.
     Idle waste is reported at the tariff(s) of the sub-intervals it spans.
-20. **Overload debounce:** sustained means a contiguous run of over-rated valid readings with
-    `last_ts − first_ts ≥ 60 s` (configurable). A single over-rated sample never alerts, no
-    matter how high, because its duration is unknown; this is what suppresses the 8-second
-    PKT-004 spike (17.50 kW → 6.10 kW eight seconds later). A fault packet or a normal reading
-    ends the run. There is no separate instantaneous "extreme" overload alert.
+20. **Overload debounce:** sustained means a contiguous run of over-rated valid readings
+    (`kw > rated_max_kw`) with `last_ts − first_ts` **strictly greater than 10 seconds**
+    (`OVERLOAD_SUSTAIN_SECONDS`, default 10; configurable). A run spanning exactly 10.0 s does
+    not alert; 11 s does. A single over-rated sample never alerts, no matter how high, because
+    its duration is unknown — this is what suppresses the 8-second PKT-004 spike (17.50 kW →
+    6.10 kW eight seconds later). A fault packet or a normal reading ends the run. There is no
+    separate instantaneous "extreme" overload alert.
 21. **Idle alert:** a contiguous run of Idle readings spans strictly more than 15 minutes
     (`last_ts − first_ts > 900 s`, configurable). It raises exactly one alert per episode.
     If the feed has only readings every 10 minutes, a 20-minute idle run (3 readings) alerts,

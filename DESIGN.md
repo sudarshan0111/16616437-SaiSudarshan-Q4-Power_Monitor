@@ -10,15 +10,15 @@ The notes conflict in four places, and each conflict drives a design choice:
 
 | Conflict | Who says what | Resolution |
 |---|---|---|
-| Alert sensitivity vs. alert storms | Ramesh wants idle/trip/overload alerts but "DO NOT flood my phone"; an 8-second spindle surge must not alert | Alerts are derived from **time-based episodes**, not single samples: overload needs ≥ 60 s above rated max, idle needs > 15 min, one alert per episode, never re-alerted. |
-| Keeping bad data vs. trusting numbers | Meenakshi: faults (`-999`/`null`) must be excluded from kWh/peak reports but **not discarded**; raw readings immutable | Append-only `raw_packets` keeps every unique packet with a status. Reports filter faults out client-side of the raw log and surface `fault_count`. Corrections go into a **separate append-only ledger** folded in at query time. |
+| Alert sensitivity vs. alert storms | Ramesh wants idle/trip/overload alerts but "DO NOT flood my phone"; an 8-second spindle surge must not alert | Alerts are derived from **time-based episodes**, not single samples: overload needs strictly **> 10 s** above rated max (8 s spikes ignored), idle needs > 15 min, one alert per episode, never re-alerted. |
+| Keeping bad data vs. trusting numbers | Meenakshi: faults (`-999`/`null`) must be excluded from kWh/peak reports but **not discarded**; raw readings immutable | Append-only `raw_packets` keeps every unique packet with a status and an `is_fault` flag (`1` for `kw == -999` or `kwh_total == null`, etc.). Reports filter `is_fault = 1` packets out of the raw log and surface `fault_count`. Corrections go into a **separate append-only ledger** folded in at query time. |
 | Meter identity ≠ machine identity | EM-05A → EM-05B swapped on M05 at 10:00, CT ratio changed | Time-bounded `meter_assignments` `[valid_from, valid_to)` with a per-assignment `ct_multiplier`. Odometer deltas never chain across assignments. Machines aggregate across their assignments. |
 | Simplicity vs. accuracy at boundaries | 17:50–18:10 crosses Normal → Peak; 21:50–22:10 crosses shift B → C | Each odometer interval is split at the union of IST tariff/shift boundaries and energy is allocated **pro-rata to time**, then priced per sub-interval's tariff and attributed to the sub-interval's shift. |
 
 ## 2. Architecture
 
 ```
-Gateway --HTTP POST /api/ingest--> [FastAPI, port 8080]
+Gateway --HTTP POST /ingest--> [FastAPI, port 8080]
                                      │
                      ┌───────────────┼────────────────┐
                      ▼               ▼                ▼
@@ -53,7 +53,7 @@ Gateway --HTTP POST /api/ingest--> [FastAPI, port 8080]
 | `sessions` | Opaque bearer tokens with `user_id`, `expires_at` |
 | `machines` | `machine_id` PK, `cell`, `machine_type`, `rated_max_kw`, `off_below_kw`, `idle_min_kw`, `idle_max_kw`, `cutting_min_kw`, `cutting_max_kw` |
 | `meter_assignments` | `meter_id`, `machine_id`, `valid_from_utc`, `valid_to_utc` (NULL = open), `ct_multiplier`, `note`. Half-open interval; no overlapping assignments per meter or per machine |
-| `raw_packets` | `packet_id` UNIQUE, `meter_id`, `ts_utc`, `ts_raw`, `kw_raw`, `kwh_total_raw`, `status` (`ok`/`fault`), `fault_reason`, `received_at`, `raw_json`. **Append-only enforced by SQLite triggers** |
+| `raw_packets` | `packet_id` UNIQUE, `meter_id`, `ts_utc`, `ts_raw`, `kw_raw`, `kwh_total_raw`, `status` (`ok`/`fault`), **`is_fault`** (`1` = fault: `kw == -999` / `kwh_total == null` / missing or non-numeric / negative), `fault_reason`, `received_at`, `raw_json`. **Append-only enforced by SQLite triggers** |
 | `ingest_log` | Every receipt attempt: `outcome` (`accepted`, `duplicate`, `fault`, `invalid`), `detail`, `out_of_order`, `received_at` — append-only |
 | `alerts` | `alert_key` UNIQUE (`TYPE:machine:first_packet_id`), `machine_id`, `type`, `severity`, `started_at_utc`, `ended_at_utc`, `message`, `details_json`, `status`, `acknowledged_by`, `acknowledged_at`, `rca_note` |
 | `manual_adjustments` | Append-only ledger: `machine_id`, `start_utc`, `end_utc`, `kwh_delta`, `reason`, `user_id`, `created_at` |
@@ -129,7 +129,7 @@ waste uses the tariff of each sub-interval.
 
 | Type | Trigger | One alert per… |
 |---|---|---|
-| `OVERLOAD` | Contiguous valid readings with `kw > rated_max_kw` whose span is **≥ 60 s** (env `OVERLOAD_SUSTAIN_SECONDS`). A single over-limit sample never alerts; PKT-004 (17.5 kW, 8 s later 6.10 kW) is recorded as a *suppressed spike* in diagnostics. | over-limit run |
+| `OVERLOAD` | Contiguous valid readings with `kw > rated_max_kw` whose span is **strictly > 10 s** (env `OVERLOAD_SUSTAIN_SECONDS`, default 10). A single over-limit sample never alerts; an 8 s startup spike or a run exactly 10 s apart never alerts (PKT-004, 17.5 kW with 6.10 kW 8 s later, is recorded as a *suppressed spike*). An 11 s over-rated run does alert. | over-limit run |
 | `IDLE_LONG` | Contiguous Idle readings spanning **> 15 min** (env `IDLE_ALERT_MINUTES`) | idle episode; `ended_at_utc` extends as the episode continues, never re-alerted |
 | `TRIP` | Odometer decreases between consecutive valid readings of the same assignment | reset event |
 | `METER_FAULT` | One or more fault packets for a mapped meter | contiguous fault episode |
@@ -160,9 +160,9 @@ tie-broken by idle kWh then machine id; only machines with idle waste > 0 are li
 | Method & path | Auth | Notes |
 |---|---|---|
 | `POST /api/login`, `POST /api/logout`, `GET /api/me` | – / token | Bearer token (also set as cookie) |
-| `POST /api/ingest` | LAN-open (optional `X-Ingest-Key` when `INGEST_API_KEY` set) | Single packet or array; returns per-packet outcome |
+| `POST /ingest` (alias `/api/ingest`) | LAN-open (optional `X-Ingest-Key` when `INGEST_API_KEY` set) | Single packet `{packet_id, meter_id, ts, kw, kwh_total}` or JSON array; returns per-packet outcome |
 | `GET /api/machines` | any user | Latest state, kW, meter, open alerts |
-| `GET /api/alerts`, `POST /api/alerts/{id}/ack` | any user / supervisor, maintenance, it_admin | Ack body `{rca_note}` stored with who/when |
+| `GET /api/alerts`, `POST /alerts/{id}/ack` (alias `/api/alerts/{id}/ack`) | any user / supervisor, maintenance, it_admin | Ack body `{rca_note}`; saves `acknowledged_by` (user id), timestamp and `rca_note` |
 | `GET /api/reports` | any user | Filters `from`, `to`, `shift`, `cell` (IST dates) |
 | `GET /api/quality`, `GET /api/packets` | any user | Fault counts, duplicates, out-of-order, suppressed spikes, raw log |
 | `GET/POST /api/adjustments` | any user / maintenance, it_admin | Append-only ledger |
@@ -176,9 +176,11 @@ Roles: **supervisor** (Ramesh, Anitha) = view + acknowledge with RCA; **maintena
 
 ## 6. Verification
 
-`tests/test_invariants.py` (pytest + FastAPI TestClient, temporary DB) asserts: duplicate
-suppression, out-of-order UTC interval, fault exclusion + fault count, M05 swap with no
-negative delta, 17:50–18:10 split (1.415/1.415, ₹26.1775), spike suppression (no overload
-alert), 8 s vs sustained overload, idle > 15 min alert, reset/trip handling, shift-C date
-attribution, adjustments folding, RBAC (manager cannot ack; supervisor cannot post
-adjustments), append-only triggers, and the exact sample totals (6.35 kWh, ₹54.3375).
+`tests/test_invariants.py` (pytest + FastAPI TestClient, temporary DB; 14 tests) asserts: duplicate
+suppression, out-of-order UTC interval, fault exclusion + fault count, `is_fault = 1` storage for
+`kw == -999` / `kwh_total == null` (and migration of legacy DBs), unprefixed `POST /ingest` and
+`POST /alerts/{id}/ack` storing user id + `rca_note`, M05 swap with no negative delta, 17:50–18:10
+split (1.415/1.415, ₹26.1775), spike suppression (no overload alert at 8 s or at exactly 10 s;
+alert at 11 s), idle > 15 min alert, reset/trip handling, shift-C date attribution, adjustments
+folding, RBAC (manager cannot ack; supervisor cannot post adjustments), append-only triggers, and
+the exact sample totals (6.35 kWh, ₹54.3375).

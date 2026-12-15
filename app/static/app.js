@@ -354,7 +354,7 @@ function renderLogin() {
       <h1>Unit-2 CNC Power &amp; Energy Monitor</h1>
       <p class="tagline">Turns noisy clamp-on meter telemetry into trustworthy alerts, shift &amp; cell cost reports and an auditable correction trail — entirely on the plant LAN.</p>
       <ul>
-        <li><span class="tick">✔</span><span><b>No alert storms.</b> Sustained overloads only (≥ 60 s), idle &gt; 15 min, and breaker-trip resets — one alert per episode.</span></li>
+        <li><span class="tick">✔</span><span><b>No alert storms.</b> Sustained overloads only (over rated for &gt; 10 s, so 8 s spindle spikes are ignored), idle &gt; 15 min, and breaker-trip resets — one alert per episode.</span></li>
         <li><span class="tick">✔</span><span><b>Messy telemetry handled.</b> Duplicates, out-of-order UTC/IST packets, faults (−999/null), odometer resets and meter swaps.</span></li>
         <li><span class="tick">✔</span><span><b>Trustworthy numbers.</b> ToD tariffs split pro-rata across 18:00 and 22:00, shift-C attributed to its start date, idle waste priced in ₹.</span></li>
         <li><span class="tick">✔</span><span><b>Immutable by design.</b> Append-only raw log; corrections live in a separate ledger with who and why.</span></li>
@@ -490,7 +490,7 @@ function renderDashboard() {
     <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost sm" data-action="refresh">↻ Refresh</button>${sampleBtn}</div>
   </div>`;
   if (!hasData) {
-    return head + `<div class="hero-empty"><div class="big">📡</div><h2>No telemetry yet</h2><p>Gateways push JSON packets to <span class="mono">POST /api/ingest</span>. Load the bundled sample feed (12 receipts: duplicates, an 8-second spindle spike, a fault, a meter swap and a tariff-boundary crossing) to see everything working. It is idempotent — loading twice adds nothing.</p><button class="btn primary" data-action="load-sample">Load sample feed</button></div>`;
+    return head + `<div class="hero-empty"><div class="big">📡</div><h2>No telemetry yet</h2><p>Gateways push JSON packets to <span class="mono">POST /ingest</span>. Load the bundled sample feed (12 receipts: duplicates, an 8-second spindle spike, a fault, a meter swap and a tariff-boundary crossing) to see everything working. It is idempotent — loading twice adds nothing.</p><button class="btn primary" data-action="load-sample">Load sample feed</button></div>`;
   }
   const kpis = `<div class="kpi-grid">
     <div class="kpi k-green"><div class="kpi-label">Cutting</div><div class="kpi-value">${s.cutting}<small>/ ${s.total} machines</small></div><div class="kpi-sub">above idle band</div></div>
@@ -557,7 +557,7 @@ function renderAlerts() {
     ? `<div class="alert-list">${state.alerts.map(alertCard).join('')}</div>`
     : `<div class="empty-card"><b>No ${state.alertsFilter === 'all' ? '' : esc(state.alertsFilter) + ' '}alerts</b>All quiet. Transient spikes under the sustain window and short idle gaps never raise alerts, and each episode raises only one alert.</div>`;
   return `<div class="page-head">
-    <div><h1>Alerts</h1><p class="sub">Time-based episodes only: sustained overload (≥ 60 s above rated max), idle &gt; 15 min, possible trip (odometer reset) and meter-fault episodes. Acknowledging stores who, when and the RCA note permanently.</p></div>
+    <div><h1>Alerts</h1><p class="sub">Time-based episodes only: sustained overload (above rated max for more than 10 s — 8 s startup spikes are ignored), idle &gt; 15 min, possible trip (odometer reset) and meter-fault episodes. Acknowledging stores who, when and the RCA note permanently.</p></div>
     <button class="btn ghost sm" data-action="refresh">↻ Refresh</button>
   </div>${toolbar}${list}`;
 }
@@ -703,7 +703,7 @@ function renderQuality() {
         <div class="spike-title">${esc(sp.machine_id)} · ${esc(sp.packet_id)} — ${fmtNum(sp.kw_max, 2)} kW vs ${fmtNum(sp.rated_max_kw, 1)} kW rated <span class="flag flag-warn">NO ALERT</span></div>
         <div class="spike-detail">${fmtIST(sp.ts_ist, { year: true, seconds: true })} IST · meter ${esc(sp.meter_id)} · ${sp.samples} over-rated sample${sp.samples > 1 ? 's' : ''} · observed span ${fmtNum(sp.observed_span_seconds, 0)} s${sp.next_reading_gap_seconds !== null ? ' · next reading ' + fmtNum(sp.next_reading_gap_seconds, 0) + ' s later' : ''}. ${esc(sp.reason)}</div>
       </div></div>`).join('')
-    : `<div class="empty-card"><b>No suppressed spikes</b>Every over-rated run either stayed below the ${state.dash ? state.dash.config.overload_sustain_seconds : 60} s sustain window or was promoted to a sustained OVERLOAD alert.</div>`;
+    : `<div class="empty-card"><b>No suppressed spikes</b>Every over-rated run either did not exceed the ${state.dash ? state.dash.config.overload_sustain_seconds : 10} s sustain window or was promoted to a sustained OVERLOAD alert.</div>`;
 
   const faultRows = q.faults.map((fx) => `<tr>
     <td><b>${esc(fx.packet_id)}</b></td><td>${esc(fx.meter_id)}</td><td>${esc(fx.machine_id || 'unmapped')}</td>
@@ -737,7 +737,7 @@ function renderQuality() {
   </tr>`).join('');
   const packetSection = state.packets.length
     ? `<div class="table-wrap"><table><thead><tr><th>Event time (IST) / raw ts</th><th>Packet</th><th>Meter → machine</th><th class="num">kW (actual)</th><th class="num">kwh_total</th><th>State / status</th><th>Flags</th></tr></thead><tbody>${packetRows}</tbody></table></div>`
-    : `<div class="empty-card"><b>No packets stored yet</b>Load the sample feed from the Dashboard or POST to /api/ingest.</div>`;
+    : `<div class="empty-card"><b>No packets stored yet</b>Load the sample feed from the Dashboard or POST to /ingest.</div>`;
 
   const meterRows = q.meter_health.map((mh) => `<tr>
     <td><b>${esc(mh.meter_id)}</b></td><td>${esc(mh.assigned_machine || '—')}</td>

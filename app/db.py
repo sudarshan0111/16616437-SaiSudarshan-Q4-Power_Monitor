@@ -159,6 +159,7 @@ CREATE TABLE IF NOT EXISTS raw_packets (
     kw_raw REAL,
     kwh_total_raw REAL,
     status TEXT NOT NULL CHECK (status IN ('ok','fault')),
+    is_fault INTEGER NOT NULL DEFAULT 0 CHECK (is_fault IN (0,1)),
     fault_reason TEXT,
     received_at TEXT NOT NULL,
     raw_json TEXT NOT NULL
@@ -259,6 +260,34 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+RAW_PACKETS_UPDATE_TRIGGER_SQL = """
+CREATE TRIGGER IF NOT EXISTS raw_packets_no_update
+BEFORE UPDATE ON raw_packets
+BEGIN
+    SELECT RAISE(ABORT, 'raw_packets is append-only: UPDATE is forbidden');
+END;
+"""
+
+
+def _migrate_raw_packets_is_fault(conn: sqlite3.Connection) -> None:
+    """Add raw_packets.is_fault to databases created before the column existed and backfill it.
+
+    The append-only UPDATE trigger is briefly dropped for this one schema migration and recreated
+    immediately afterwards; no raw reading values are changed, only the derived is_fault flag.
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(raw_packets)").fetchall()}
+    if "is_fault" in cols:
+        return
+    conn.executescript(
+        """
+        DROP TRIGGER IF EXISTS raw_packets_no_update;
+        ALTER TABLE raw_packets ADD COLUMN is_fault INTEGER NOT NULL DEFAULT 0 CHECK (is_fault IN (0,1));
+        UPDATE raw_packets SET is_fault = CASE WHEN status = 'fault' THEN 1 ELSE 0 END;
+        """
+        + RAW_PACKETS_UPDATE_TRIGGER_SQL
+    )
+
+
 def init_db(conn: sqlite3.Connection | None = None) -> None:
     """Create schema (idempotent) and seed users, machines and meter assignments."""
     own = conn is None
@@ -267,6 +296,7 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA_SQL)
+        _migrate_raw_packets_is_fault(conn)
         now = fmt_utc(now_utc())
         with conn:
             existing_users = {

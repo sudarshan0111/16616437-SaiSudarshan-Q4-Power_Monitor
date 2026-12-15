@@ -2,28 +2,31 @@
 
 ## Top summary — What works / What partly works / What I did not do
 
-### What works (implemented and verified by `pytest`, 12 tests passing, plus browser walkthrough)
+### What works (implemented and verified by `pytest`, 14 tests passing, plus browser walkthrough)
 
 * **Schema + seed** (`cnc_monitor.db`, auto-created): 5 users with PBKDF2-hashed PINs, 12 machines with
   the exact kW thresholds, 13 time-bounded `meter_assignments` (EM-01A…EM-12A plus M05 `EM-05A` until
   10:00 IST 2026-11-10 and `EM-05B` after, with `ct_multiplier`), append-only `raw_packets` (unique
-  `packet_id`), `ingest_log`, `alerts` (`acknowledged_by`, `rca_note`, timestamps), append-only
-  `manual_adjustments` (`user_id`, `reason`).
-* **Ingest** `POST /api/ingest` (single object or array): UTC / `+05:30` / naive-as-IST timestamps,
-  duplicate `packet_id` ignored and logged (including payload mismatch), fault classification
-  (`-999`, null, non-numeric, negative), out-of-order arrival flagged and processed by event time,
-  optional `X-Ingest-Key`, per-packet outcome. Idempotent sample loader (`POST /api/sample/load`,
-  `scripts/load_sample.py`, `--file` for custom feeds with `//` comments).
+  `packet_id`, **`is_fault`** flag), `ingest_log`, `alerts` (`acknowledged_by` user id, `rca_note`,
+  timestamps), append-only `manual_adjustments` (`user_id`, `reason`).
+* **Ingest** `POST /ingest` (alias `/api/ingest`; single object or array): UTC / `+05:30` /
+  naive-as-IST timestamps, duplicate `packet_id` ignored and logged (including payload mismatch),
+  fault classification stored with **`is_fault = 1`** (`kw == -999`, `kwh_total == null`, plus
+  missing/non-numeric/negative values) and excluded from energy math, out-of-order arrival flagged
+  and processed by event time, optional `X-Ingest-Key`, per-packet outcome. Idempotent sample loader
+  (`POST /api/sample/load`, `scripts/load_sample.py`, `--file` for custom feeds with `//` comments).
 * **Energy & reports**: odometer deltas per meter assignment, reset → new counter value (never
   negative) + `TRIP` alert, pro-rata split at 06:00 / 14:00 / 18:00 / 22:00 IST across tariff and
   shift boundaries, shift C attributed to its start date, idle waste only when both bracketing
   readings are idle, manual adjustments folded pro-rata into the same buckets, fault counts, zero-fault
   exclusion. Sample total **6.35 kWh / ₹54.3375**, M09 boundary split 1.415/1.415, M05 **0.00 kWh**
   with no negative delta.
-* **Alerts**: episode-based `OVERLOAD` (sustained ≥ 60 s), `IDLE_LONG` (> 15 min), `TRIP` (odometer
-  reset), `METER_FAULT` (fault episodes). `PKT-004` 8-second spike is suppressed and shown as a
-  diagnostic. Deterministic `alert_key` upsert preserves acknowledgement + RCA when an episode is
-  extended; acknowledged alerts are never deleted; supervisor/maintenance/IT ack, manager read-only.
+* **Alerts**: episode-based `OVERLOAD` (over rated for **strictly > 10 s**; 8 s startup spikes and
+  runs exactly 10 s apart are ignored), `IDLE_LONG` (> 15 min), `TRIP` (odometer reset), `METER_FAULT`
+  (fault episodes). `PKT-004` 8-second spike is suppressed and shown as a diagnostic. Deterministic
+  `alert_key` upsert preserves acknowledgement + RCA when an episode is extended; acknowledged alerts
+  are never deleted; supervisor/maintenance/IT ack via `POST /alerts/{id}/ack` (alias
+  `/api/alerts/{id}/ack`) saving `acknowledged_by` (user id) and `rca_note`, manager read-only.
 * **RBAC**: bearer token (and HttpOnly cookie) sessions; 5 users; role checks tested.
 * **UI** at `http://localhost:8080`: login, dashboard with machine cards and threshold bars, alerts
   with ack + RCA, reports with Day/Week/Shift/Cell filters, top-3 wasters, data quality page, raw log,
@@ -35,8 +38,8 @@
 ### What partly works / has limits
 
 * **Alert timeliness is tied to gateway cadence.** A sustained overload is confirmed only once a
-  later over-rated reading shows ≥ 60 s elapsed; a single over-rated sample never alerts (this is
-  deliberate, to suppress startup spikes). With 10-minute readings an overload alert can be raised up
+  later over-rated reading shows > 10 s elapsed; a single over-rated sample never alerts (this is
+  deliberate, to suppress startup spikes). With sparse readings an overload alert can be raised up
   to one sampling interval after it truly began. Idle > 15 min is likewise detected from readings
   that bracket > 15 min.
 * **Trip detection is odometer-reset based.** A breaker trip that resets `kwh_total` raises `TRIP`;
@@ -134,17 +137,23 @@
 * **Revisit if:** Meters send sub-minute data and the transition share matters financially.
 
 ### ADR-6 — Episode-based alerts with debounce; one alert per episode; recompute + upsert preserves ack
-* **Decision:** `OVERLOAD` needs a contiguous over-rated run spanning ≥ 60 s (env-tunable) — a single
-  over-rated sample never alerts; `IDLE_LONG` needs a contiguous Idle run strictly > 15 min;
-  `TRIP` on odometer decrease; `METER_FAULT` per contiguous fault run. `alert_key =
-  TYPE:machine:first_packet_id`. On each ingest/mapping change, alerts for affected machines are
-  recomputed and upserted; ack fields are untouched; stale *unacknowledged* alerts are removed,
-  acknowledged ones are retained as audit. No reminders/re-alerts.
+* **Decision:** `OVERLOAD` needs a contiguous over-rated run (`kw > rated_max_kw`) spanning
+  **strictly more than 10 s** (`OVERLOAD_SUSTAIN_SECONDS`, default 10) — a single over-rated sample
+  never alerts, and an 8 s startup spike or a run ending exactly 10.0 s after it started is ignored
+  (recorded as a suppressed-spike diagnostic); an 11 s run alerts. `IDLE_LONG` needs a contiguous
+  Idle run strictly > 15 min; `TRIP` on odometer decrease; `METER_FAULT` per contiguous fault run.
+  `alert_key = TYPE:machine:first_packet_id`. On each ingest/mapping change, alerts for affected
+  machines are recomputed and upserted; ack fields are untouched; stale *unacknowledged* alerts are
+  removed, acknowledged ones are retained as audit. No reminders/re-alerts.
 * **Alternatives:** Alert on every over-threshold sample; rate limiting / cool-down windows; alert per
-  sample with dedupe by time; immediate alert on single extreme kW.
-* **Why:** Directly answers Ramesh's flood complaint and Prakash/Meenakshi's sample: PKT-004's 17.5 kW
-  for 8 s is recorded as a suppressed spike, no alert. Deterministic recompute means late/out-of-order
-  packets cannot corrupt alert state.
+  sample with dedupe by time; immediate alert on single extreme kW; a longer 60 s sustain window.
+* **Why:** Directly answers Ramesh's flood complaint: PKT-004's 17.5 kW for 8 s is recorded as a
+  suppressed spike, no alert, while a genuine sustained overload is caught after 10 s. Deterministic
+  recompute means late/out-of-order packets cannot corrupt alert state.
+* **Revision note:** the first cut used a 60 s sustain window. The candidate's follow-up instruction
+  specified "kw > rated_max for > 10 seconds, ignoring 8s startup spikes", so the default became 10 s
+  with a strict greater-than comparison (8 s and exactly 10 s suppressed; 11 s alerts) and the tests
+  were updated accordingly. Only the environment default changed — the algorithm is the same.
 * **Revisit if:** Plant wants configurable thresholds per machine/shift or repeat reminders while an
   episode stays open; add reminder cadence and per-machine overrides.
 
@@ -207,6 +216,18 @@
   is the business-relevant metric.
 * **Revisit if:** Stakeholders prefer kWh-based ranking — it is a one-line sort key change.
 
+### ADR-12 — Gateway-facing unprefixed routes with `/api/*` aliases; explicit `is_fault` column
+* **Decision:** `POST /ingest` and `POST /alerts/{id}/ack` are the documented primary routes;
+  `/api/ingest` and `/api/alerts/{id}/ack` remain as hidden aliases used by the bundled SPA. Fault
+  packets carry `raw_packets.is_fault = 1` (valid packets `0`) in addition to `status`; all analytics
+  filters use `is_fault`. Existing databases are migrated at startup by adding the column, backfilling
+  from `status` with the append-only trigger briefly dropped and immediately recreated.
+* **Alternatives:** Only `/api/*` routes; deriving fault status only from `status`/`kw_raw` in every
+  query; recreating the database on schema change (unacceptable once raw packets exist).
+* **Why:** Matches the candidate's interface instruction exactly, keeps the UI working unchanged,
+  makes fault filtering a single indexed boolean predicate, and preserves existing raw data.
+* **Revisit if:** An API gateway prefix is introduced later; then keep one canonical route set.
+
 ---
 
 ## Where the AI was wrong and how I caught it
@@ -215,7 +236,7 @@
    `POST /api/machines/{id}/swap-meter` selected `m2.machine_id` without joining/aliasing a table,
    causing `sqlite3.OperationalError: no such column: m2.machine_id` (HTTP 500).
    **Caught by:** `test_swap_meter_api_conflicts_and_ct_multiplier` failing with the traceback.
-   **Fix:** `SELECT a.*, a.machine_id AS other_machine FROM meter_assignments a …`. Re-run: 12/12 pass.
+   **Fix:** `SELECT a.*, a.machine_id AS other_machine FROM meter_assignments a …`. Re-run: all tests pass (14/14 today).
 2. **Dashboard polling re-rendered the whole DOM every 15 s even when nothing changed.** While
    clicking through the alerts tab in the browser check, a click landed on a stale element because
    the poll had replaced the page. It could also wipe half-typed text on the dashboard.
@@ -265,4 +286,4 @@
 | kWh with resets, out-of-order packets, duplicates | Odometer delta per assignment; reset → new counter value (never negative) + `TRIP`; dedupe by unique `packet_id` (first copy wins); intervals built in event-time order, never arrival order | ADR-2, `analytics.interval_delta`, `ingest.ingest_payloads` |
 | Time-bounded meter→machine mapping for M05 | Half-open `[valid_from, valid_to)` rows; EM-05A until 10:00 IST, EM-05B from 10:00 IST; machine aggregates both; deltas never cross assignments; `ct_multiplier` per row; swap API closes/opens & rejects conflicts | ADR-4, `meter_assignments`, `/api/machines/{id}/swap-meter` |
 | Allocation across tariff (17:50→18:10) and shift (21:50→22:10) boundaries | Split at union `{06:00, 14:00, 18:00, 22:00}` IST; energy and adjustments pro-rata to duration; shift C attributed to start date; rate per sub-interval | ADR-3, `timeutil.split_interval`, `analytics._allocate` |
-| Prevent false overload alerts on 8 s spikes while catching sustained overloads / >15 min idle | Sustained overload needs contiguous over-rated run ≥ 60 s; single sample never alerts (PKT-004 suppressed, shown in Data Quality); idle alert needs contiguous idle run strictly > 15 min; one alert per episode keyed by first packet; ack + RCA preserved on episode extension | ADR-6, `analytics._overload_candidates`, `_idle_candidates`, `sync_alerts` |
+| Prevent false overload alerts on 8 s spikes while catching sustained overloads / >15 min idle | Sustained overload needs a contiguous over-rated run strictly > 10 s (8 s and exactly 10 s runs suppressed, PKT-004 shown in Data Quality as a no-alert spike; 11 s+ alerts); single sample never alerts; idle alert needs contiguous idle run strictly > 15 min; one alert per episode keyed by first packet; ack + RCA preserved on episode extension | ADR-6, `analytics._overload_candidates`, `_idle_candidates`, `sync_alerts` |

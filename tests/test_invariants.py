@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import config
+from app.db import init_db
 from app.main import app
 from app.timeutil import IST, split_interval
 
@@ -18,8 +19,8 @@ SAMPLE_DAY = "2026-11-10"
 def client(tmp_path, monkeypatch):
     db = tmp_path / "test.db"
     monkeypatch.setenv("CNC_DB_PATH", str(db))
-    monkeypatch.setenv("OVERLOAD_SUSTAIN_SECONDS", "60")
-    monkeypatch.setenv("IDLE_ALERT_MINUTES", "15")
+    monkeypatch.delenv("OVERLOAD_SUSTAIN_SECONDS", raising=False)  # exercise the default: > 10 s
+    monkeypatch.delenv("IDLE_ALERT_MINUTES", raising=False)  # exercise the default: > 15 min
     monkeypatch.delenv("INGEST_API_KEY", raising=False)
     with TestClient(app) as c:
         yield c
@@ -286,18 +287,19 @@ def test_spike_is_suppressed_and_sustained_overload_alerts_once(client):
     assert spike["machine_id"] == "M01" and spike["packet_id"] == "PKT-004"
     assert spike["kw_max"] == 17.5 and spike["rated_max_kw"] == 15.0
     assert spike["next_reading_gap_seconds"] == 8.0
+    assert spike["sustain_threshold_seconds"] == 10  # default rule: over rated for > 10 s
 
-    # M04: two over-rated samples 30 s apart => still below the 60 s sustain window => no alert
+    # M04: two over-rated samples only 8 s apart (startup-spike pattern) => not > 10 s => no alert
     ingest(client, [
         pkt("S-01", "EM-04A", "2026-11-10T10:00:00+05:30", 12.0, 10.0),
-        pkt("S-02", "EM-04A", "2026-11-10T10:00:30+05:30", 12.5, 10.2),
+        pkt("S-02", "EM-04A", "2026-11-10T10:00:08+05:30", 12.5, 10.02),
     ])
     assert alerts(client, h, type="OVERLOAD") == []
     spikes = client.get("/api/quality", headers=h).json()["suppressed_spikes"]
     m04_spikes = [s for s in spikes if s["machine_id"] == "M04"]
-    assert len(m04_spikes) == 1 and m04_spikes[0]["observed_span_seconds"] == 30.0 and m04_spikes[0]["samples"] == 2
+    assert len(m04_spikes) == 1 and m04_spikes[0]["observed_span_seconds"] == 8.0 and m04_spikes[0]["samples"] == 2
 
-    # M03: sustained overload across 65 s (3 readings) => exactly one OVERLOAD alert
+    # M03: sustained overload across 65 s (3 readings, > 10 s) => exactly one OVERLOAD alert
     ingest(client, [
         pkt("O-01", "EM-03A", "2026-11-10T10:00:00+05:30", 12.0, 100.0),
         pkt("O-02", "EM-03A", "2026-11-10T10:00:30+05:30", 12.2, 100.2),
@@ -327,6 +329,25 @@ def test_spike_is_suppressed_and_sustained_overload_alerts_once(client):
 
     # a second ack is rejected (audit record is final)
     assert client.post(f"/api/alerts/{ov['id']}/ack", headers=h, json={"rca_note": "changed"}).status_code == 409
+
+    # M11: exactly 10.0 s over rated is NOT "> 10 s" => suppressed; 11.0 s => sustained OVERLOAD alert
+    ingest(client, [
+        pkt("N-01", "EM-11A", "2026-11-10T10:00:00+05:30", 20.0, 1.00),
+        pkt("N-02", "EM-11A", "2026-11-10T10:00:10+05:30", 20.0, 1.10),
+    ])
+    assert len(alerts(client, h, type="OVERLOAD")) == 1  # still only M03
+    spikes = client.get("/api/quality", headers=h).json()["suppressed_spikes"]
+    m11 = [s for s in spikes if s["machine_id"] == "M11"]
+    assert len(m11) == 1 and m11[0]["observed_span_seconds"] == 10.0 and m11[0]["samples"] == 2
+
+    ingest(client, [pkt("N-03", "EM-11A", "2026-11-10T10:00:11+05:30", 19.5, 1.12)])
+    overloads = alerts(client, h, type="OVERLOAD")
+    assert len(overloads) == 2
+    m11_alert = [a for a in overloads if a["machine_id"] == "M11"][0]
+    assert m11_alert["alert_key"] == "OVERLOAD:M11:N-01"
+    assert m11_alert["details"]["samples"] == 3 and m11_alert["details"]["observed_span_seconds"] == 11.0
+    spikes = client.get("/api/quality", headers=h).json()["suppressed_spikes"]
+    assert [s for s in spikes if s["machine_id"] == "M11"] == []  # promoted to a real alert
 
 
 # --------------------------------------------------------------------------- 7. idle > 15 min + idle waste
@@ -580,3 +601,131 @@ def test_duplicate_packet_id_with_different_payload_keeps_first_copy(client):
     assert len(packets) == 1 and packets[0]["kw_raw"] == 5.0 and packets[0]["kwh_total_raw"] == 100.0
     q = client.get("/api/quality", headers=h).json()
     assert q["duplicates"][0]["detail"] == "payload mismatch - first accepted copy kept"
+
+
+# --------------------------------------------------------------------------- 13. /ingest + /alerts/{id}/ack + is_fault
+def test_unprefixed_ingest_and_ack_routes_and_is_fault_column(client):
+    h_ramesh = login(client, "ramesh", "1111")
+
+    # single object on POST /ingest (no /api prefix)
+    r = client.post("/ingest", json=pkt("R-01", "EM-02A", "2026-11-10T07:00:00+05:30", 6.0, 100.0))
+    assert r.status_code == 200, r.text
+    assert r.json()["summary"]["accepted"] == 1
+
+    # array on POST /ingest: duplicate, valid pair, and faults (kw == -999 / kwh_total == null / kw null)
+    r = client.post("/ingest", json=[
+        pkt("R-01", "EM-02A", "2026-11-10T07:00:00+05:30", 6.0, 100.0),       # duplicate
+        pkt("R-02", "EM-02A", "2026-11-10T07:10:00+05:30", 6.0, 101.0),       # valid
+        pkt("F-01", "EM-01A", "2026-11-10T07:00:00+05:30", -999.0, 1300.0),    # kw == -999
+        pkt("F-02", "EM-01A", "2026-11-10T07:05:00+05:30", 6.0, None),         # kwh_total == null
+        pkt("F-03", "EM-03A", "2026-11-10T07:05:00+05:30", None, 50.0),        # kw null
+    ])
+    assert r.status_code == 200, r.text
+    assert r.json()["summary"] == {"received": 5, "accepted": 1, "fault": 3, "duplicate": 1, "invalid": 0}
+
+    # re-sending is idempotent
+    again = client.post("/ingest", json=pkt("R-02", "EM-02A", "2026-11-10T07:10:00+05:30", 6.0, 101.0)).json()
+    assert again["summary"]["accepted"] == 0 and again["summary"]["duplicate"] == 1
+
+    # is_fault column stored as 1 for faults, 0 for valid packets
+    conn = raw_db()
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(raw_packets)").fetchall()}
+    assert "is_fault" in cols
+    flags = {
+        r["packet_id"]: (r["is_fault"], r["status"])
+        for r in conn.execute("SELECT packet_id, is_fault, status FROM raw_packets").fetchall()
+    }
+    conn.close()
+    assert flags == {
+        "R-01": (0, "ok"),
+        "R-02": (0, "ok"),
+        "F-01": (1, "fault"),
+        "F-02": (1, "fault"),
+        "F-03": (1, "fault"),
+    }
+    packets = {p["packet_id"]: p for p in client.get("/api/packets", headers=h_ramesh).json()["packets"]}
+    assert packets["F-01"]["is_fault"] is True and packets["R-02"]["is_fault"] is False
+
+    # faults stored but excluded from energy math: only R-01 -> R-02 counts (1.0 kWh on M02, Normal, Shift A)
+    rep = report(client, h_ramesh, **{"from": SAMPLE_DAY, "to": SAMPLE_DAY})
+    assert rep["totals"]["kwh"] == 1.0 and rep["totals"]["cost"] == 8.0
+    assert rep["totals"]["faults"] == 3
+    m02 = {m["machine_id"]: m for m in rep["by_machine"]}["M02"]
+    assert m02["kwh"] == 1.0 and m02["cost"] == 8.0
+    assert {m["machine_id"]: m for m in rep["by_machine"]}["M01"]["kwh"] == 0.0
+
+    # METER_FAULT episodes raised for mapped fault packets (M01: F-01+F-02 contiguous; M03: F-03)
+    fault_alerts = alerts(client, h_ramesh, type="METER_FAULT")
+    assert sorted(a["machine_id"] for a in fault_alerts) == ["M01", "M03"]
+    m01_alert = [a for a in fault_alerts if a["machine_id"] == "M01"][0]
+    assert m01_alert["details"]["fault_count"] == 2
+
+    # POST /alerts/{id}/ack (no /api prefix) saves user_id and rca_note
+    rca = "operator left coolant pump on during tea break"
+    r = client.post(f"/alerts/{m01_alert['id']}/ack", headers=h_ramesh, json={"rca_note": rca})
+    assert r.status_code == 200, r.text
+    acked = r.json()
+    assert acked["status"] == "acknowledged"
+    assert acked["rca_note"] == rca
+    assert acked["acknowledged_by"]["username"] == "ramesh"
+    assert acked["acknowledged_at_utc"]
+
+    conn = raw_db()
+    row = conn.execute(
+        """SELECT a.acknowledged_by, a.rca_note, u.username
+           FROM alerts a JOIN users u ON u.id = a.acknowledged_by WHERE a.id = ?""",
+        (m01_alert["id"],),
+    ).fetchone()
+    conn.close()
+    assert row["username"] == "ramesh"
+    assert row["acknowledged_by"] == acked["acknowledged_by"]["id"]
+    assert row["rca_note"] == rca
+
+    # manager still cannot ack through the unprefixed route
+    h_kav = login(client, "kavitha", "4444")
+    m03_alert = [a for a in fault_alerts if a["machine_id"] == "M03"][0]
+    assert client.post(f"/alerts/{m03_alert['id']}/ack", headers=h_kav, json={"rca_note": "x"}).status_code == 403
+
+
+# --------------------------------------------------------------------------- 14. schema migration
+def test_existing_db_migrates_is_fault_column_without_breaking_append_only(tmp_path, monkeypatch):
+    db = tmp_path / "legacy.db"
+    monkeypatch.setenv("CNC_DB_PATH", str(db))
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE raw_packets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            packet_id TEXT NOT NULL UNIQUE,
+            meter_id TEXT NOT NULL,
+            ts_utc TEXT NOT NULL,
+            ts_raw TEXT NOT NULL,
+            kw_raw REAL,
+            kwh_total_raw REAL,
+            status TEXT NOT NULL CHECK (status IN ('ok','fault')),
+            fault_reason TEXT,
+            received_at TEXT NOT NULL,
+            raw_json TEXT NOT NULL
+        );
+        INSERT INTO raw_packets (packet_id, meter_id, ts_utc, ts_raw, kw_raw, kwh_total_raw, status, fault_reason, received_at, raw_json)
+        VALUES
+          ('OLD-1','EM-01A','2026-11-10T00:30:00.000000Z','2026-11-10T06:00:00+05:30',5.0,100.0,'ok',NULL,'2026-11-10T00:30:00.000000Z','{}'),
+          ('OLD-2','EM-01A','2026-11-10T00:35:00.000000Z','2026-11-10T06:05:00+05:30',-999.0,NULL,'fault','kw fault sentinel (-999)','2026-11-10T00:35:00.000000Z','{}');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    init_db()  # should add is_fault, backfill it, and keep the append-only trigger
+
+    conn = sqlite3.connect(str(db))
+    conn.row_factory = sqlite3.Row
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(raw_packets)").fetchall()}
+    assert "is_fault" in cols
+    flags = {r["packet_id"]: r["is_fault"] for r in conn.execute("SELECT packet_id, is_fault FROM raw_packets").fetchall()}
+    assert flags == {"OLD-1": 0, "OLD-2": 1}
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute("UPDATE raw_packets SET is_fault = 0 WHERE packet_id = 'OLD-2'")
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute("DELETE FROM raw_packets WHERE packet_id = 'OLD-2'")
+    conn.close()

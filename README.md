@@ -53,19 +53,29 @@ run; every later run reports 12 duplicates and adds nothing. To push a custom fe
 `//` trailing comments like the brief's sample):
 
 ```bash
-python scripts/load_sample.py --file path/to/feed.json     # POSTs to /api/ingest
+python scripts/load_sample.py --file path/to/feed.json     # POSTs to /ingest
 ```
 
-Any gateway/simulator can push directly:
+Any gateway/simulator can push directly to **`POST /ingest`** (single packet or JSON array;
+`/api/ingest` is kept as an alias):
 
 ```bash
-curl -s -X POST http://localhost:8080/api/ingest \
+curl -s -X POST http://localhost:8080/ingest \
   -H 'Content-Type: application/json' \
   -d '{"packet_id":"PKT-101","meter_id":"EM-05B","ts":"2026-11-10T10:15:00+05:30","kw":9.0,"kwh_total":5.00}'
-# single object or JSON array; outcome per packet is returned
+
+curl -s -X POST http://localhost:8080/ingest \
+  -H 'Content-Type: application/json' \
+  -d '[{"packet_id":"PKT-102","meter_id":"EM-05B","ts":"2026-11-10T04:45:00Z","kw":9.0,"kwh_total":6.00}]'
+# each response lists every packet's outcome: accepted | fault | duplicate | invalid, plus alerts_sync
 ```
 
-`/api/ingest` and `/api/sample/load` are open on the trusted plant LAN by default. Set
+* `Z` and `+05:30` timestamps are both normalized to UTC (naive timestamps are treated as IST).
+* Duplicate `packet_id`s are ignored idempotently (first accepted copy wins; every receipt is logged).
+* Fault packets (`kw == -999`, `kwh_total == null`, or missing/non-numeric/negative values) are stored
+  in `raw_packets` with **`is_fault = 1`** and are excluded from all energy math.
+
+`/ingest` and `/api/sample/load` are open on the trusted plant LAN by default. Set
 `INGEST_API_KEY` to require `X-Ingest-Key: <value>` on both.
 
 ---
@@ -97,7 +107,7 @@ curl -s "http://localhost:8080/api/reports?from=2026-11-10&to=2026-11-10" -H "Au
 | Tab | What you see |
 |---|---|
 | **Dashboard** | Live per-machine state **Cutting / Idle / Off** (with kW vs dual thresholds bar, meter, last reading time, idle duration, open alerts) grouped by Cell C1/C2/C3, plus latest-day kWh, cost, idle waste and open-alert KPIs. Polls every 15 s and only re-renders when data changed. |
-| **Alerts** | Episode alerts: `OVERLOAD` (sustained ≥ 60 s above rated), `IDLE_LONG` (> 15 min idle), `TRIP` (odometer reset), `METER_FAULT`. Supervisors/maintenance/IT can **Acknowledge** with an RCA note; who/when/note are saved permanently. Filter Open / Acknowledged / All. |
+| **Alerts** | Episode alerts: `OVERLOAD` (above rated max for **strictly > 10 s**; 8 s startup spikes are ignored), `IDLE_LONG` (> 15 min idle), `TRIP` (odometer reset), `METER_FAULT`. Supervisors/maintenance/IT can **Acknowledge** with an RCA note; who/when/note are saved permanently. Filter Open / Acknowledged / All. |
 | **Reports** | Date / Day or Week (Mon–Sun) / Shift / Cell filters. Total kWh, cost, idle waste (kWh + ₹), faults, adjustments; **Peak / Normal / Off-Peak** breakdown; **Top 3 energy-wasting machines** for the period/week and per shift; per-shift, per-cell and per-machine tables. |
 | **Data Quality** | Unique vs received packets, faults (raw retained, excluded from kWh), duplicates, out-of-order arrivals, **suppressed transient spikes**, odometer resets, raw packet log with flags, meter health. |
 | **Adjustments** | Append-only manual corrections ledger (± kWh, window, reason, who, when) and an append form for maintenance/IT. Folded into reports and ToD buckets. |
@@ -128,7 +138,7 @@ For **2026-11-10** the reports show:
 | Fault packets | 1 (`PKT-010`, retained, excluded from kWh) |
 | Duplicate receipts | 1 (`PKT-003`, ignored by `packet_id`) |
 | Out-of-order receipts | 1 (`PKT-015` arrived after `PKT-013`, processed as 13:45→13:55 IST) |
-| Suppressed spikes | 1 (`PKT-004` 17.50 kW, next reading 8 s later → below 60 s window, **no overload alert**) |
+| Suppressed spikes | 1 (`PKT-004` 17.50 kW, next reading 8 s later → not > 10 s, **no overload alert**) |
 | Odometer resets | 0 |
 | Alerts raised | 1 `METER_FAULT` on M05 (`PKT-010`); no OVERLOAD / IDLE_LONG / TRIP |
 | M05 kWh | 0.00 — EM-05A and EM-05B are never chained; each has a single valid reading, so no delta exists yet |
@@ -146,11 +156,11 @@ sustained overload, week/shift-C attribution, adjustment folding, RBAC, append-o
 | Method & path | Auth | Purpose |
 |---|---|---|
 | `POST /api/login` · `POST /api/logout` · `GET /api/me` | – / token | Session (bearer token + cookie) |
-| `POST /api/ingest` | LAN-open / `X-Ingest-Key` | Ingest single packet or array; returns per-packet outcome + alert sync counts |
+| `POST /ingest` (alias `/api/ingest`) | LAN-open / `X-Ingest-Key` | Ingest single packet `{packet_id, meter_id, ts, kw, kwh_total}` or JSON array; dedupe by `packet_id`; stores faults with `is_fault = 1`; returns per-packet outcome + alert sync counts |
 | `POST /api/sample/load` | LAN-open / `X-Ingest-Key` | Idempotently load bundled sample feed |
 | `GET /api/machines` | any user | Latest state/kW/meter/alerts per machine + summary + latest data day |
 | `GET /api/alerts?status=open\|acknowledged\|all&type=&machine_id=` | any user | List alerts with ack + RCA |
-| `POST /api/alerts/{id}/ack` | supervisor, maintenance, it_admin | Body `{"rca_note": "..."}`; stores who/when/note; second ack → 409 |
+| `POST /alerts/{id}/ack` (alias `/api/alerts/{id}/ack`) | supervisor, maintenance, it_admin | Body `{"rca_note": "..."}`; saves `acknowledged_by` (user id), timestamp and `rca_note`; second ack → 409 |
 | `GET /api/reports?from=&to=&shift=&cell=` | any user | Totals, ToD breakdown, per-shift (top 3 wasters each), per-cell, per-machine, period top 3, fault counts, adjustments |
 | `GET /api/quality` · `GET /api/packets?status=&limit=` | any user | Data quality diagnostics + raw packet log |
 | `GET /api/adjustments` · `POST /api/adjustments` | any user / maintenance, it_admin | Append-only correction ledger (machine_id, start, end, kwh_delta, reason) |
@@ -160,8 +170,8 @@ sustained overload, week/shift-C attribution, adjustment folding, RBAC, append-o
 Examples:
 
 ```bash
-# Acknowledge alert 1 with an RCA note as Ramesh
-curl -s -X POST http://localhost:8080/api/alerts/1/ack \
+# Acknowledge alert 1 with an RCA note as Ramesh (unprefixed gateway-facing route)
+curl -s -X POST http://localhost:8080/alerts/1/ack \
   -H "Authorization: Bearer $RAMESH_TOKEN" -H 'Content-Type: application/json' \
   -d '{"rca_note":"operator left coolant pump on during tea break"}'
 
@@ -185,7 +195,7 @@ the report defaults to the latest day that has telemetry.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CNC_DB_PATH` | `./cnc_monitor.db` | SQLite file location |
-| `OVERLOAD_SUSTAIN_SECONDS` | `60` | Over-rated run span needed before an `OVERLOAD` alert |
+| `OVERLOAD_SUSTAIN_SECONDS` | `10` | Over-rated run must span **strictly more** than this many seconds to raise an `OVERLOAD` alert (8 s spikes ignored) |
 | `IDLE_ALERT_MINUTES` | `15` | Idle span strictly greater than this raises `IDLE_LONG` |
 | `INGEST_API_KEY` | unset (open on LAN) | If set, ingest/sample-load require `X-Ingest-Key` |
 | `SESSION_HOURS` | `12` | Login session lifetime |
@@ -198,15 +208,19 @@ the report defaults to the latest day that has telemetry.
 python -m pytest -q
 ```
 
-12 tests in `tests/test_invariants.py` run against a fresh temporary SQLite DB each and cover:
+14 tests in `tests/test_invariants.py` run against a fresh temporary SQLite DB each and cover:
 seed data (users, 12 machines with exact thresholds, 13 assignments incl. M05 swap + `ct_multiplier`);
 sample totals and idempotent reload; duplicate + out-of-order UTC ordering + fault exclusion;
 append-only DB triggers on `raw_packets`, `ingest_log` and `manual_adjustments`; meter-swap isolation
 and odometer reset (never negative, `TRIP` alert); ToD/shift boundary split, shift-C attribution and
-filters; spike suppression vs sustained overload + ack/RCA persistence on alert extension; idle
-threshold (> 15 min, not = 15) and idle-waste accounting; adjustments folding + RBAC + validation;
-alert ack RBAC and auth; swap-meter API incl. conflicts and CT multiplier; ingest validation,
-faults, unmapped meters and naive-timestamp handling; duplicate `packet_id` with differing payload.
+filters; spike suppression at 8 s and at exactly 10 s vs sustained overload at 11 s and 65 s + ack/RCA
+persistence on alert extension; idle threshold (> 15 min, not = 15) and idle-waste accounting;
+adjustments folding + RBAC + validation; alert ack RBAC and auth; swap-meter API incl. conflicts and
+CT multiplier; ingest validation, faults, unmapped meters and naive-timestamp handling; duplicate
+`packet_id` with differing payload; unprefixed `POST /ingest` (single + array) and
+`POST /alerts/{id}/ack` saving `user_id` + `rca_note`; `is_fault = 1` storage for `kw == -999` /
+`kwh_total == null` with exclusion from energy; migration of a legacy DB to add `is_fault` while
+keeping append-only triggers.
 
 ---
 
@@ -224,7 +238,7 @@ app/
   static/       index.html · styles.css · app.js (SPA, no build step)
 data/sample_feed.json     clean JSON of the brief's sample feed
 scripts/load_sample.py    HTTP loader for the sample or any JSON feed file
-tests/test_invariants.py  pytest suite (12 tests)
+tests/test_invariants.py  pytest suite (14 tests)
 DESIGN.md · ASSUMPTIONS.md · DECISIONS.md · PROMPTS.md
 requirements.txt · Dockerfile · docker-compose.yml · .gitignore
 ```

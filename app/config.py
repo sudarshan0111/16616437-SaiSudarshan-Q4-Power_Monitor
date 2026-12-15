@@ -12,7 +12,9 @@ def db_path() -> Path:
 
 
 def overload_sustain_seconds() -> int:
-    return int(os.environ.get("OVERLOAD_SUSTAIN_SECONDS", "60"))
+    """Overload must persist STRICTLY LONGER than this many seconds (default 10 s).
+    8-second spindle startup spikes therefore never raise an OVERLOAD alert."""
+    return int(os.environ.get("OVERLOAD_SUSTAIN_SECONDS", "10"))
 
 
 def idle_alert_minutes() -> float:
