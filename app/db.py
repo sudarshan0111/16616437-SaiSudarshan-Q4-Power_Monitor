@@ -105,6 +105,38 @@ def seed_assignments() -> list[dict]:
 
 
 # --------------------------------------------------------------------------- schema
+# Manual corrections ledger: append-only, tied to a raw packet, folded over the raw reading at
+# query time. Raw packets are never modified. Each row overrides the fields it provides
+# (adjusted_kw and/or adjusted_kwh); when several rows target the same packet, the latest
+# non-null value per field wins.
+MANUAL_ADJUSTMENTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS manual_adjustments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    packet_id TEXT NOT NULL REFERENCES raw_packets(packet_id),
+    adjusted_kw REAL CHECK (adjusted_kw IS NULL OR adjusted_kw >= 0),
+    adjusted_kwh REAL CHECK (adjusted_kwh IS NULL OR adjusted_kwh >= 0),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK (adjusted_kw IS NOT NULL OR adjusted_kwh IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_adjust_packet ON manual_adjustments (packet_id);
+"""
+
+MANUAL_ADJUSTMENTS_TRIGGERS_SQL = """
+CREATE TRIGGER IF NOT EXISTS manual_adjustments_no_update
+BEFORE UPDATE ON manual_adjustments
+BEGIN
+    SELECT RAISE(ABORT, 'manual_adjustments is append-only: UPDATE is forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS manual_adjustments_no_delete
+BEFORE DELETE ON manual_adjustments
+BEGIN
+    SELECT RAISE(ABORT, 'manual_adjustments is append-only: DELETE is forbidden');
+END;
+"""
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -223,31 +255,7 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_machine ON alerts (machine_id, status);
 
--- Manual corrections ledger: append-only, folded into reports at query time.
-CREATE TABLE IF NOT EXISTS manual_adjustments (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    machine_id TEXT NOT NULL REFERENCES machines(machine_id),
-    start_utc TEXT NOT NULL,
-    end_utc TEXT NOT NULL,
-    kwh_delta REAL NOT NULL,
-    reason TEXT NOT NULL,
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_adjust_machine ON manual_adjustments (machine_id, start_utc);
-
-CREATE TRIGGER IF NOT EXISTS manual_adjustments_no_update
-BEFORE UPDATE ON manual_adjustments
-BEGIN
-    SELECT RAISE(ABORT, 'manual_adjustments is append-only: UPDATE is forbidden');
-END;
-
-CREATE TRIGGER IF NOT EXISTS manual_adjustments_no_delete
-BEFORE DELETE ON manual_adjustments
-BEGIN
-    SELECT RAISE(ABORT, 'manual_adjustments is append-only: DELETE is forbidden');
-END;
-"""
+""" + MANUAL_ADJUSTMENTS_TABLE_SQL + MANUAL_ADJUSTMENTS_TRIGGERS_SQL
 
 
 # --------------------------------------------------------------------------- connection
@@ -288,6 +296,31 @@ def _migrate_raw_packets_is_fault(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_manual_adjustments(conn: sqlite3.Connection) -> None:
+    """Replace the legacy window-based ledger (machine_id/start/end/kwh_delta) with the
+    packet-correction ledger. Any pre-existing legacy rows are preserved in an archive table
+    (manual_adjustments_legacy[_N]); they are not deleted."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(manual_adjustments)").fetchall()}
+    if not cols or "packet_id" in cols:
+        return
+    legacy = "manual_adjustments_legacy"
+    n = 1
+    while conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (legacy,)
+    ).fetchone():
+        n += 1
+        legacy = f"manual_adjustments_legacy_{n}"
+    conn.executescript(
+        f"""
+        ALTER TABLE manual_adjustments RENAME TO {legacy};
+        DROP TRIGGER IF EXISTS manual_adjustments_no_update;
+        DROP TRIGGER IF EXISTS manual_adjustments_no_delete;
+        """
+        + MANUAL_ADJUSTMENTS_TABLE_SQL
+        + MANUAL_ADJUSTMENTS_TRIGGERS_SQL
+    )
+
+
 def init_db(conn: sqlite3.Connection | None = None) -> None:
     """Create schema (idempotent) and seed users, machines and meter assignments."""
     own = conn is None
@@ -295,6 +328,9 @@ def init_db(conn: sqlite3.Connection | None = None) -> None:
         conn = get_conn()
     try:
         conn.execute("PRAGMA journal_mode = WAL")
+        # Migrate the ledger before running the full schema script: on a legacy DB the old
+        # manual_adjustments table lacks packet_id, which the new schema's index references.
+        _migrate_manual_adjustments(conn)
         conn.executescript(SCHEMA_SQL)
         _migrate_raw_packets_is_fault(conn)
         now = fmt_utc(now_utc())

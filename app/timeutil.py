@@ -7,12 +7,14 @@ IST = timezone(timedelta(hours=5, minutes=30), "IST")
 UTC = timezone.utc
 
 SHIFTS = ("A", "B", "C")
+SHIFT_WINDOWS = {"A": "06:00–14:00", "B": "14:00–22:00", "C": "22:00–06:00"}
 SHIFT_LABELS = {
     "A": "A (06:00–14:00)",
     "B": "B (14:00–22:00)",
     "C": "C (22:00–06:00)",
 }
 TARIFFS = ("peak", "normal", "off_peak")
+TARIFF_HOURS = {"peak": "18:00–22:00", "normal": "06:00–18:00", "off_peak": "22:00–06:00"}
 TARIFF_LABELS = {"peak": "Peak (18:00–22:00)", "normal": "Normal (06:00–18:00)", "off_peak": "Off-Peak (22:00–06:00)"}
 TARIFF_RATES = {"peak": 10.50, "normal": 8.00, "off_peak": 6.00}
 

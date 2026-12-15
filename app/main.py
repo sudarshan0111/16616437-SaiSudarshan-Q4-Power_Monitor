@@ -19,6 +19,9 @@ from .analytics import (
     compute_report,
     list_alerts,
     list_packets,
+    load_assignments,
+    load_machines,
+    resolve_assignment,
     sync_alerts,
 )
 from .auth import (
@@ -35,6 +38,9 @@ from .ingest import MAX_BATCH, ingest_payloads
 from .timeutil import (
     IST,
     SHIFTS,
+    SHIFT_WINDOWS,
+    TARIFF_HOURS,
+    TARIFF_RATES,
     fmt_utc,
     iso_ist,
     iso_week_label,
@@ -71,10 +77,10 @@ class AckBody(BaseModel):
 
 
 class AdjustmentBody(BaseModel):
-    machine_id: str
-    start: str
-    end: str
-    kwh_delta: float
+    packet_id: str
+    adjusted_kw: float | None = None
+    adjusted_kwh: float | None = None
+    user_id: int | None = None  # optional; must match the authenticated maintenance user
     reason: str
 
 
@@ -243,57 +249,51 @@ def ack_alert(alert_id: int, body: AckBody, user: dict = Depends(require_roles(*
 
 
 # --------------------------------------------------------------------------- reports
-@app.get("/api/reports")
-def reports(
-    date_from: str | None = Query(None, alias="from"),
-    date_to: str | None = Query(None, alias="to"),
-    shift: str | None = Query(None),
-    cell: str | None = Query(None),
-    user: dict = Depends(get_current_user),
-):
-    conn = get_conn()
-    try:
-        status_payload = compute_machines_status(conn)
-        machines_payload = status_payload["machines"]
-        today_ist = now_utc().astimezone(IST).date()
-        default_day = (
-            date.fromisoformat(status_payload["latest_data_day"])
-            if status_payload["latest_data_day"]
-            else today_ist
-        )
-        if not date_from and not date_to:
-            frm = to = default_day
-        else:
-            try:
-                frm = parse_local_date(date_from) if date_from else parse_local_date(date_to)
-                to = parse_local_date(date_to) if date_to else frm
-            except ValueError:
-                raise HTTPException(status_code=400, detail="from/to must be dates in YYYY-MM-DD format")
-        if frm > to:
-            raise HTTPException(status_code=400, detail="'from' must not be after 'to'")
-        if (to - frm).days > 366:
-            raise HTTPException(status_code=400, detail="Date range too large (max 366 days)")
+def _report_payload(
+    conn,
+    date_from: str | None,
+    date_to: str | None,
+    shift: str | None,
+    cell: str | None,
+) -> dict:
+    """Validate filters and build the full report payload (shared by /api/reports and /reports/shifts)."""
+    status_payload = compute_machines_status(conn)
+    machines_payload = status_payload["machines"]
+    today_ist = now_utc().astimezone(IST).date()
+    default_day = (
+        date.fromisoformat(status_payload["latest_data_day"])
+        if status_payload["latest_data_day"]
+        else today_ist
+    )
+    if not date_from and not date_to:
+        frm = to = default_day
+    else:
+        try:
+            frm = parse_local_date(date_from) if date_from else parse_local_date(date_to)
+            to = parse_local_date(date_to) if date_to else frm
+        except ValueError:
+            raise HTTPException(status_code=400, detail="from/to must be dates in YYYY-MM-DD format")
+    if frm > to:
+        raise HTTPException(status_code=400, detail="'from' must not be after 'to'")
+    if (to - frm).days > 366:
+        raise HTTPException(status_code=400, detail="Date range too large (max 366 days)")
 
-        shift_f = None
-        if shift and shift.strip().lower() not in ("", "all"):
-            shift_f = shift.strip().upper()
-            if shift_f not in SHIFTS:
-                raise HTTPException(status_code=400, detail="shift must be A, B, C or all")
+    shift_f = None
+    if shift and shift.strip().lower() not in ("", "all"):
+        shift_f = shift.strip().upper()
+        if shift_f not in SHIFTS:
+            raise HTTPException(status_code=400, detail="shift must be A, B, C or all")
 
-        cell_f = None
-        if cell and cell.strip().lower() not in ("", "all"):
-            cell_f = cell.strip().upper()
-            valid_cells = {m["cell"] for m in machines_payload}
-            if cell_f not in valid_cells:
-                raise HTTPException(
-                    status_code=400, detail=f"cell must be one of {sorted(valid_cells)} or all"
-                )
+    cell_f = None
+    if cell and cell.strip().lower() not in ("", "all"):
+        cell_f = cell.strip().upper()
+        valid_cells = {m["cell"] for m in machines_payload}
+        if cell_f not in valid_cells:
+            raise HTTPException(
+                status_code=400, detail=f"cell must be one of {sorted(valid_cells)} or all"
+            )
 
-        report = compute_report(conn, frm, to, shift_f, cell_f)
-    finally:
-        conn.close()
-
-    report.pop("_readings_count", None)
+    report = compute_report(conn, frm, to, shift_f, cell_f)
     monday, sunday = week_range(frm)
     report["week"] = {
         "label": iso_week_label(frm),
@@ -304,6 +304,91 @@ def reports(
     report["generated_at_ist"] = iso_ist(now_utc())
     report["default_day"] = default_day.isoformat()
     return report
+
+
+@app.get("/api/reports")
+def reports(
+    date_from: str | None = Query(None, alias="from"),
+    date_to: str | None = Query(None, alias="to"),
+    shift: str | None = Query(None),
+    cell: str | None = Query(None),
+    user: dict = Depends(get_current_user),
+):
+    conn = get_conn()
+    try:
+        return _report_payload(conn, date_from, date_to, shift, cell)
+    finally:
+        conn.close()
+
+
+def _shifts_payload(report: dict) -> dict:
+    """Shape GET /reports/shifts: per-shift and per-cell total kWh, cost, idle waste (kWh and
+    Rs), fault counts and the top 3 energy-wasting machines, with the ToD tariff breakdown.
+
+    Energy and cost are pro-rated across IST shifts A (06:00–14:00), B (14:00–22:00),
+    C (22:00–06:00, attributed to its start date) and tariffs Peak/Normal/Off-Peak.
+    Corrections from manual_adjustments are already folded into these effective numbers.
+    """
+
+    def _row(item: dict, id_key: str) -> dict:
+        out = {
+            id_key: item[id_key],
+            "kwh": item["kwh"],
+            "raw_kwh": item["raw_kwh"],
+            "adjustment_kwh": item["adjustment_kwh"],
+            "cost": item["cost"],
+            "raw_cost": item["raw_cost"],
+            "adjustment_cost": item["adjustment_cost"],
+            "idle_kwh": item["idle_kwh"],
+            "idle_cost": item["idle_cost"],
+            "idle_waste_kwh": item["idle_kwh"],
+            "idle_waste_cost": item["idle_cost"],
+            "faults": item["faults"],
+            "by_tariff": item["by_tariff"],
+            "top_wasters": item["top_wasters"],
+        }
+        if id_key == "shift":
+            out["date"] = item["date"]
+            out["label"] = item["label"]
+        return out
+
+    totals = dict(report["totals"])
+    totals["idle_waste_kwh"] = totals["idle_kwh"]
+    totals["idle_waste_cost"] = totals["idle_cost"]
+    return {
+        "filters": report["filters"],
+        "rates": report["rates"],
+        "tariffs": {
+            "peak": {"label": "Peak", "hours": TARIFF_HOURS["peak"], "rate": TARIFF_RATES["peak"]},
+            "normal": {"label": "Normal", "hours": TARIFF_HOURS["normal"], "rate": TARIFF_RATES["normal"]},
+            "off_peak": {"label": "Off-Peak", "hours": TARIFF_HOURS["off_peak"], "rate": TARIFF_RATES["off_peak"]},
+        },
+        "shift_windows": {k: SHIFT_WINDOWS[k] for k in SHIFTS},
+        "totals": totals,
+        "by_shift": [_row(s, "shift") for s in report["by_shift"]],
+        "by_cell": [_row(c, "cell") for c in report["by_cell"]],
+        "top_wasters_period": report["top_wasters_period"],
+        "week": report["week"],
+        "generated_at_ist": report["generated_at_ist"],
+        "default_day": report["default_day"],
+    }
+
+
+@app.get("/reports/shifts")
+@app.get("/api/reports/shifts", include_in_schema=False)
+def reports_shifts(
+    date_from: str | None = Query(None, alias="from"),
+    date_to: str | None = Query(None, alias="to"),
+    shift: str | None = Query(None),
+    cell: str | None = Query(None),
+    user: dict = Depends(get_current_user),
+):
+    conn = get_conn()
+    try:
+        report = _report_payload(conn, date_from, date_to, shift, cell)
+    finally:
+        conn.close()
+    return _shifts_payload(report)
 
 
 # --------------------------------------------------------------------------- data quality / raw log
@@ -336,20 +421,30 @@ def packets(
 
 
 # --------------------------------------------------------------------------- adjustments ledger
-def _adjustment_view(r) -> dict:
-    start = parse_stored(r["start_utc"])
-    end = parse_stored(r["end_utc"])
+def _adjustment_view(conn, r, assignments: list[dict] | None = None, machines: dict | None = None) -> dict:
+    if assignments is None:
+        assignments = load_assignments(conn)
+    if machines is None:
+        machines = load_machines(conn)
+    ts = parse_stored(r["ts_utc"])
+    a = resolve_assignment(assignments, r["meter_id"], ts)
+    mid = a["machine_id"] if a else None
+    m = machines.get(mid) if mid else None
     created = parse_stored(r["created_at"])
     return {
         "id": r["id"],
-        "machine_id": r["machine_id"],
-        "cell": r["cell"],
-        "machine_type": r["machine_type"],
-        "start_utc": r["start_utc"],
-        "start_ist": iso_ist(start),
-        "end_utc": r["end_utc"],
-        "end_ist": iso_ist(end),
-        "kwh_delta": r["kwh_delta"],
+        "packet_id": r["packet_id"],
+        "machine_id": mid,
+        "cell": m["cell"] if m else None,
+        "machine_type": m["machine_type"] if m else None,
+        "meter_id": r["meter_id"],
+        "ts_utc": r["ts_utc"],
+        "ts_ist": iso_ist(ts),
+        "raw_kw": r["kw_raw"],
+        "raw_kwh_total": r["kwh_total_raw"],
+        "raw_is_fault": bool(r["is_fault"]),
+        "adjusted_kw": r["adjusted_kw"],
+        "adjusted_kwh": r["adjusted_kwh"],
         "reason": r["reason"],
         "user": {
             "id": r["user_id"],
@@ -361,61 +456,84 @@ def _adjustment_view(r) -> dict:
     }
 
 
-_ADJ_SELECT = """SELECT a.*, u.username, u.display_name, m.cell, m.machine_type
+_ADJ_SELECT = """SELECT a.*, u.username, u.display_name,
+                        r.meter_id, r.ts_utc, r.ts_raw, r.kw_raw, r.kwh_total_raw, r.is_fault
                  FROM manual_adjustments a
                  JOIN users u ON u.id = a.user_id
-                 JOIN machines m ON m.machine_id = a.machine_id"""
+                 JOIN raw_packets r ON r.packet_id = a.packet_id"""
 
 
-@app.get("/api/adjustments")
+@app.get("/adjustments")
+@app.get("/api/adjustments", include_in_schema=False)
 def list_adjustments(user: dict = Depends(get_current_user)):
     conn = get_conn()
     try:
+        assignments = load_assignments(conn)
+        machines = load_machines(conn)
         rows = conn.execute(_ADJ_SELECT + " ORDER BY a.id DESC").fetchall()
-        items = [_adjustment_view(r) for r in rows]
-        return {
-            "adjustments": items,
-            "total_kwh_delta": round(sum(i["kwh_delta"] for i in items), 4),
-            "can_adjust": user["role"] in MAINT_ROLES,
-        }
+        items = [_adjustment_view(conn, r, assignments, machines) for r in rows]
+        return {"adjustments": items, "count": len(items), "can_adjust": user["role"] in MAINT_ROLES}
     finally:
         conn.close()
 
 
-@app.post("/api/adjustments", status_code=201)
+@app.post("/adjustments", status_code=201)
+@app.post("/api/adjustments", status_code=201, include_in_schema=False)
 def add_adjustment(body: AdjustmentBody, user: dict = Depends(require_roles(*MAINT_ROLES))):
-    machine_id = body.machine_id.strip()
+    """Record a manual correction against a raw packet (maintenance / it_admin only).
+
+    The raw packet is never modified: (packet_id, adjusted_kw, adjusted_kwh, user_id, reason) is
+    appended to manual_adjustments and folded over the raw reading at calculation time in all
+    reports, dashboards and alert detection.
+    """
+    packet_id = (body.packet_id or "").strip()
     reason = (body.reason or "").strip()
+    if not packet_id:
+        raise HTTPException(status_code=400, detail="packet_id is required")
+    if not reason:
+        raise HTTPException(status_code=400, detail="reason is required (why the correction was made)")
+    if len(reason) > 1000:
+        raise HTTPException(status_code=400, detail="reason too long (max 1000 characters)")
+    if body.adjusted_kw is None and body.adjusted_kwh is None:
+        raise HTTPException(status_code=400, detail="Provide adjusted_kw and/or adjusted_kwh")
+    for name, val in (("adjusted_kw", body.adjusted_kw), ("adjusted_kwh", body.adjusted_kwh)):
+        if val is not None and (not math.isfinite(val) or val < 0):
+            raise HTTPException(status_code=400, detail=f"{name} must be a finite number >= 0")
+    if body.user_id is not None and int(body.user_id) != int(user["id"]):
+        raise HTTPException(
+            status_code=403, detail="user_id must match the authenticated maintenance user"
+        )
     conn = get_conn()
     try:
-        m = conn.execute("SELECT * FROM machines WHERE machine_id = ?", (machine_id,)).fetchone()
-        if m is None:
-            raise HTTPException(status_code=404, detail=f"Unknown machine_id '{machine_id}'")
-        try:
-            start = parse_dt(body.start)
-            end = parse_dt(body.end)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        if end <= start:
-            raise HTTPException(status_code=400, detail="end must be after start")
-        if (end - start).total_seconds() > 366 * 86400:
-            raise HTTPException(status_code=400, detail="Adjustment window too large (max 366 days)")
-        if not math.isfinite(body.kwh_delta) or body.kwh_delta == 0:
-            raise HTTPException(status_code=400, detail="kwh_delta must be a finite non-zero number")
-        if not reason:
-            raise HTTPException(status_code=400, detail="reason is required (why the correction was made)")
-        if len(reason) > 1000:
-            raise HTTPException(status_code=400, detail="reason too long (max 1000 characters)")
+        raw = conn.execute("SELECT * FROM raw_packets WHERE packet_id = ?", (packet_id,)).fetchone()
+        if raw is None:
+            raise HTTPException(status_code=404, detail=f"Unknown packet_id '{packet_id}'")
         now = fmt_utc(now_utc())
         with conn:
             cur = conn.execute(
-                """INSERT INTO manual_adjustments (machine_id, start_utc, end_utc, kwh_delta, reason, user_id, created_at)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (machine_id, fmt_utc(start), fmt_utc(end), float(body.kwh_delta), reason, user["id"], now),
+                """INSERT INTO manual_adjustments (packet_id, adjusted_kw, adjusted_kwh, user_id, reason, created_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    packet_id,
+                    float(body.adjusted_kw) if body.adjusted_kw is not None else None,
+                    float(body.adjusted_kwh) if body.adjusted_kwh is not None else None,
+                    user["id"],
+                    reason,
+                    now,
+                ),
             )
             new_id = cur.lastrowid
+            assignments = load_assignments(conn)
+            a = resolve_assignment(assignments, raw["meter_id"], parse_stored(raw["ts_utc"]))
+            alerts_sync = (
+                sync_alerts(conn, [a["machine_id"]], commit=False)
+                if a is not None
+                else {"inserted": 0, "updated": 0, "removed": 0, "candidates": 0}
+            )
         row = conn.execute(_ADJ_SELECT + " WHERE a.id = ?", (new_id,)).fetchone()
-        return _adjustment_view(row)
+        view = _adjustment_view(conn, row, assignments)
+        view["alerts_sync"] = alerts_sync
+        return view
     finally:
         conn.close()
 

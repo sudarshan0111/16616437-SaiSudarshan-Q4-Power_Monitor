@@ -42,6 +42,14 @@ def _msg_ts(dt: datetime) -> str:
 # --------------------------------------------------------------------------- loading / mapping
 @dataclass(frozen=True)
 class Reading:
+    """A raw packet with meter→machine mapping and (optionally) maintenance corrections folded in.
+
+    ``kw_raw`` / ``kwh_raw`` / ``raw_is_fault`` are always the immutable values stored in
+    ``raw_packets``. ``adj_kw`` / ``adj_kwh`` are the effective ledger overrides (None when no
+    correction applies). ``kw`` / ``kwh`` are the effective values after overrides and
+    ``ct_multiplier``; ``status`` is the effective validity used by all analytics.
+    """
+
     packet_id: str
     meter_id: str
     machine_id: str | None
@@ -49,21 +57,35 @@ class Reading:
     ts: datetime  # aware UTC
     kw_raw: float | None
     kwh_raw: float | None
-    status: str  # 'ok' | 'fault'
+    raw_is_fault: int
+    status: str  # effective 'ok' | 'fault' (raw fault packets become ok only with both corrections)
     fault_reason: str | None
     ct_multiplier: float = 1.0
     ts_raw: str = ""
     raw_json: str = ""
     received_at: str = ""
-    is_fault: int = 0  # mirrors raw_packets.is_fault (1 = fault, excluded from energy math)
+    is_fault: int = 0  # mirrors raw_packets.is_fault (raw flag, kept for display/fault counts)
+    adj_kw: float | None = None
+    adj_kwh: float | None = None
+    has_adjustment: bool = False
+
+    @property
+    def eff_kw_raw(self) -> float | None:
+        return self.adj_kw if self.adj_kw is not None else self.kw_raw
+
+    @property
+    def eff_kwh_raw(self) -> float | None:
+        return self.adj_kwh if self.adj_kwh is not None else self.kwh_raw
 
     @property
     def kw(self) -> float | None:
-        return None if self.kw_raw is None else self.kw_raw * self.ct_multiplier
+        v = self.eff_kw_raw
+        return None if v is None else v * self.ct_multiplier
 
     @property
     def kwh(self) -> float | None:
-        return None if self.kwh_raw is None else self.kwh_raw * self.ct_multiplier
+        v = self.eff_kwh_raw
+        return None if v is None else v * self.ct_multiplier
 
 
 def load_machines(conn) -> dict[str, dict]:
@@ -92,9 +114,34 @@ def resolve_assignment(assignments: list[dict], meter_id: str, ts: datetime) -> 
     return None
 
 
-def load_readings(conn, assignments: list[dict] | None = None) -> list[Reading]:
+def load_adjustment_overrides(conn) -> dict[str, dict]:
+    """Effective packet-level corrections from the append-only ledger.
+
+    Rows are folded in insertion order; for each packet the latest non-null ``adjusted_kw`` and
+    the latest non-null ``adjusted_kwh`` are the effective overrides.
+    """
+    overrides: dict[str, dict] = {}
+    try:
+        rows = conn.execute(
+            "SELECT packet_id, adjusted_kw, adjusted_kwh FROM manual_adjustments ORDER BY id"
+        ).fetchall()
+    except Exception:
+        return overrides
+    for row in rows:
+        o = overrides.setdefault(row["packet_id"], {"kw": None, "kwh": None})
+        if row["adjusted_kw"] is not None:
+            o["kw"] = float(row["adjusted_kw"])
+        if row["adjusted_kwh"] is not None:
+            o["kwh"] = float(row["adjusted_kwh"])
+    return overrides
+
+
+def load_readings(
+    conn, assignments: list[dict] | None = None, apply_adjustments: bool = True
+) -> list[Reading]:
     if assignments is None:
         assignments = load_assignments(conn)
+    overrides = load_adjustment_overrides(conn) if apply_adjustments else {}
     rows = conn.execute("SELECT * FROM raw_packets ORDER BY ts_utc, packet_id").fetchall()
     readings: list[Reading] = []
     for r in rows:
@@ -102,6 +149,12 @@ def load_readings(conn, assignments: list[dict] | None = None) -> list[Reading]:
         a = resolve_assignment(assignments, r["meter_id"], ts)
         row_keys = r.keys()
         is_fault = int(r["is_fault"]) if "is_fault" in row_keys and r["is_fault"] is not None else (1 if r["status"] == "fault" else 0)
+        adj = overrides.get(r["packet_id"], {})
+        adj_kw = adj.get("kw")
+        adj_kwh = adj.get("kwh")
+        # A raw fault packet enters the energy math only when maintenance supplies BOTH a
+        # corrected kW and a corrected kwh_total. Valid packets stay valid when corrected.
+        eff_ok = (is_fault == 0) or (adj_kw is not None and adj_kwh is not None)
         readings.append(
             Reading(
                 packet_id=r["packet_id"],
@@ -111,13 +164,17 @@ def load_readings(conn, assignments: list[dict] | None = None) -> list[Reading]:
                 ts=ts,
                 kw_raw=r["kw_raw"],
                 kwh_raw=r["kwh_total_raw"],
-                status="fault" if is_fault else "ok",
+                raw_is_fault=is_fault,
+                status="ok" if eff_ok else "fault",
                 fault_reason=r["fault_reason"],
                 ct_multiplier=a["ct_multiplier"] if a else 1.0,
                 ts_raw=r["ts_raw"],
                 raw_json=r["raw_json"],
                 received_at=r["received_at"],
                 is_fault=is_fault,
+                adj_kw=adj_kw,
+                adj_kwh=adj_kwh,
+                has_adjustment=adj_kw is not None or adj_kwh is not None,
             )
         )
     return readings
@@ -184,65 +241,66 @@ def interval_delta(p1: Reading, p2: Reading) -> tuple[float, bool]:
 
 
 # --------------------------------------------------------------------------- report engine
-def _new_machine_acc() -> dict:
-    return {"metered_kwh": 0.0, "adjusted_kwh": 0.0, "idle_kwh": 0.0}
+def _new_fact() -> dict:
+    return {"kwh": 0.0, "idle_kwh": 0.0}
 
 
 def _new_acc() -> dict:
     return {
-        "metered_kwh": 0.0,
-        "adjusted_kwh": 0.0,
+        "kwh": 0.0,
         "idle_kwh": 0.0,
-        "metered_cost": 0.0,
-        "adjusted_cost": 0.0,
+        "cost": 0.0,
         "idle_cost": 0.0,
         "by_tariff": {t: {"kwh": 0.0, "cost": 0.0} for t in TARIFFS},
     }
 
 
-def _add_to_acc(acc: dict, tariff: str, kwh_metered: float, kwh_adjusted: float, idle_kwh: float) -> None:
+def _add_fact(acc: dict, tariff: str, kwh: float, idle_kwh: float) -> None:
     rate = TARIFF_RATES[tariff]
-    acc["metered_kwh"] += kwh_metered
-    acc["adjusted_kwh"] += kwh_adjusted
+    cost = kwh * rate
+    idle_cost = idle_kwh * rate
+    acc["kwh"] += kwh
     acc["idle_kwh"] += idle_kwh
-    mc = kwh_metered * rate
-    ac = kwh_adjusted * rate
-    ic = idle_kwh * rate
-    acc["metered_cost"] += mc
-    acc["adjusted_cost"] += ac
-    acc["idle_cost"] += ic
+    acc["cost"] += cost
+    acc["idle_cost"] += idle_cost
     tt = acc["by_tariff"][tariff]
-    tt["kwh"] += kwh_metered + kwh_adjusted
-    tt["cost"] += mc + ac
+    tt["kwh"] += kwh
+    tt["cost"] += cost
 
 
-def _finish_acc(acc: dict) -> dict:
+def _finish_pair(eff: dict, raw: dict) -> dict:
+    """Primary numbers are the effective (corrected) values; raw_* shows what meters reported
+    and adjustment_* is the net effect of the manual_adjustments ledger on that bucket."""
     return {
-        "kwh": r4(acc["metered_kwh"] + acc["adjusted_kwh"]),
-        "metered_kwh": r4(acc["metered_kwh"]),
-        "adjusted_kwh": r4(acc["adjusted_kwh"]),
-        "idle_kwh": r4(acc["idle_kwh"]),
-        "cost": r4(acc["metered_cost"] + acc["adjusted_cost"]),
-        "idle_cost": r4(acc["idle_cost"]),
+        "kwh": r4(eff["kwh"]),
+        "raw_kwh": r4(raw["kwh"]),
+        "adjustment_kwh": r4(eff["kwh"] - raw["kwh"]),
+        "cost": r4(eff["cost"]),
+        "raw_cost": r4(raw["cost"]),
+        "adjustment_cost": r4(eff["cost"] - raw["cost"]),
+        "idle_kwh": r4(eff["idle_kwh"]),
+        "idle_cost": r4(eff["idle_cost"]),
+        "raw_idle_kwh": r4(raw["idle_kwh"]),
+        "raw_idle_cost": r4(raw["idle_cost"]),
         "by_tariff": {
-            t: {"kwh": r4(acc["by_tariff"][t]["kwh"]), "cost": r4(acc["by_tariff"][t]["cost"])}
+            t: {"kwh": r4(eff["by_tariff"][t]["kwh"]), "cost": r4(eff["by_tariff"][t]["cost"])}
             for t in TARIFFS
         },
     }
 
 
-def _compute_facts(conn, machines: dict, assignments: list[dict]):
-    """Return (facts, fault_facts, readings).
+def _build_facts(readings: list[Reading], machines: dict) -> dict[tuple, dict]:
+    """Bucket energy per (shift_date, shift, tariff, machine_id) for a set of readings.
 
-    facts[(shift_date_iso, shift, tariff, machine_id)] = {metered_kwh, adjusted_kwh, idle_kwh}
-    fault_facts[(shift_date_iso, shift, machine_id)] = count
+    Readings are grouped per (machine, meter assignment) and sorted chronologically by event
+    time (never arrival order). Each interval's energy is the effective odometer delta (reset
+    handling included) allocated pro-rata across tariff and shift boundaries. Idle waste is the
+    energy of intervals whose two bracketing valid readings are both Idle.
     """
-    readings = load_readings(conn, assignments)
-    facts: dict[tuple, dict] = defaultdict(_new_machine_acc)
-
+    facts: dict[tuple, dict] = defaultdict(_new_fact)
     by_assignment: dict[tuple, list[Reading]] = defaultdict(list)
     for r in readings:
-        if r.status == "ok" and r.machine_id is not None:
+        if r.status == "ok" and r.machine_id is not None and r.kw is not None and r.kwh is not None:
             by_assignment[(r.machine_id, r.assignment_id)].append(r)
 
     for (mid, _aid), plist in by_assignment.items():
@@ -255,31 +313,10 @@ def _compute_facts(conn, machines: dict, assignments: list[dict]):
             both_idle = machine_state(p1.kw, m) == "idle" and machine_state(p2.kw, m) == "idle"
             for seg in _allocate(delta, p1.ts, p2.ts):
                 key = (seg["shift_date"], seg["shift"], seg["tariff"], mid)
-                facts[key]["metered_kwh"] += seg["kwh"]
+                facts[key]["kwh"] += seg["kwh"]
                 if both_idle:
                     facts[key]["idle_kwh"] += seg["kwh"]
-
-    # Fault counts by shift/machine (mapped at packet time)
-    fault_facts: dict[tuple, int] = defaultdict(int)
-    for r in readings:
-        if r.status == "fault" and r.machine_id is not None:
-            sd, sh = shift_at(r.ts)
-            fault_facts[(sd.isoformat(), sh, r.machine_id)] += 1
-
-    # Manual adjustments folded in via the same pro-rata splitter
-    for row in conn.execute("SELECT * FROM manual_adjustments").fetchall():
-        mid = row["machine_id"]
-        if mid not in machines:
-            continue
-        start = parse_stored(row["start_utc"])
-        end = parse_stored(row["end_utc"])
-        if end <= start:
-            continue
-        for seg in _allocate(float(row["kwh_delta"]), start, end):
-            key = (seg["shift_date"], seg["shift"], seg["tariff"], mid)
-            facts[key]["adjusted_kwh"] += seg["kwh"]
-
-    return facts, fault_facts, readings
+    return facts
 
 
 def _top_wasters(machine_accs: dict[str, dict], machines: dict, n: int = 3) -> list[dict]:
@@ -294,12 +331,15 @@ def _top_wasters(machine_accs: dict[str, dict], machines: dict, n: int = 3) -> l
                     "cell": m["cell"],
                     "idle_kwh": r4(acc["idle_kwh"]),
                     "idle_cost": r4(acc["idle_cost"]),
-                    "kwh": r4(acc["metered_kwh"] + acc["adjusted_kwh"]),
-                    "cost": r4(acc["metered_cost"] + acc["adjusted_cost"]),
+                    "kwh": r4(acc["kwh"]),
+                    "cost": r4(acc["cost"]),
                 }
             )
     rows.sort(key=lambda x: (-x["idle_cost"], -x["idle_kwh"], x["machine_id"]))
-    return rows[:n]
+    rows = rows[:n]
+    for i, row in enumerate(rows, 1):
+        row["rank"] = i
+    return rows
 
 
 def compute_report(
@@ -311,37 +351,56 @@ def compute_report(
 ) -> dict:
     machines = load_machines(conn)
     assignments = load_assignments(conn)
-    facts, fault_facts, readings = _compute_facts(conn, machines, assignments)
 
-    allowed = {
-        mid for mid, m in machines.items() if cell_filter is None or m["cell"] == cell_filter
-    }
+    # Raw readings = exactly what the meters reported. Effective readings = raw packets with the
+    # append-only manual_adjustments ledger folded over them. Every primary report number comes
+    # from the effective set; raw_* / adjustment_* decompose the effect of corrections.
+    raw_readings = load_readings(conn, assignments, apply_adjustments=False)
+    eff_readings = load_readings(conn, assignments, apply_adjustments=True)
+    raw_facts = _build_facts(raw_readings, machines)
+    eff_facts = _build_facts(eff_readings, machines)
+
+    # Fault counts always reflect raw fault packets (data-quality truth), mapped at packet time.
+    fault_facts: dict[tuple, int] = defaultdict(int)
+    for r in raw_readings:
+        if r.raw_is_fault and r.machine_id is not None:
+            sd, sh = shift_at(r.ts)
+            fault_facts[(sd.isoformat(), sh, r.machine_id)] += 1
+
+    allowed = {mid for mid, m in machines.items() if cell_filter is None or m["cell"] == cell_filter}
     frm_s, to_s = date_from.isoformat(), date_to.isoformat()
 
-    period = _new_acc()
-    shift_acc: dict[tuple, dict] = defaultdict(_new_acc)
-    shift_machine_acc: dict[tuple, dict[str, dict]] = defaultdict(lambda: defaultdict(_new_acc))
-    cell_acc: dict[str, dict] = defaultdict(_new_acc)
-    machine_acc: dict[str, dict] = defaultdict(_new_acc)
+    def _accumulate(facts: dict[tuple, dict]) -> dict:
+        d = {
+            "period": _new_acc(),
+            "shift": defaultdict(_new_acc),
+            "shift_machine": defaultdict(lambda: defaultdict(_new_acc)),
+            "cell": defaultdict(_new_acc),
+            "cell_machine": defaultdict(lambda: defaultdict(_new_acc)),
+            "machine": defaultdict(_new_acc),
+        }
+        for (sd, sh, tariff, mid), f in facts.items():
+            if not (frm_s <= sd <= to_s) or mid not in allowed:
+                continue
+            if shift_filter and sh != shift_filter:
+                continue
+            cell = machines[mid]["cell"]
+            kwh, idle = f["kwh"], f["idle_kwh"]
+            _add_fact(d["period"], tariff, kwh, idle)
+            _add_fact(d["shift"][(sd, sh)], tariff, kwh, idle)
+            _add_fact(d["shift_machine"][(sd, sh)][mid], tariff, kwh, idle)
+            _add_fact(d["cell"][cell], tariff, kwh, idle)
+            _add_fact(d["cell_machine"][cell][mid], tariff, kwh, idle)
+            _add_fact(d["machine"][mid], tariff, kwh, idle)
+        return d
+
+    raw_d = _accumulate(raw_facts)
+    eff_d = _accumulate(eff_facts)
+
     shift_faults: dict[tuple, int] = defaultdict(int)
     cell_faults: dict[str, int] = defaultdict(int)
     machine_faults: dict[str, int] = defaultdict(int)
     period_faults = 0
-
-    for (sd, sh, tariff, mid), f in facts.items():
-        if not (frm_s <= sd <= to_s) or mid not in allowed:
-            continue
-        if shift_filter and sh != shift_filter:
-            continue
-        _add_to_acc(period, tariff, f["metered_kwh"], f["adjusted_kwh"], f["idle_kwh"])
-        _add_to_acc(shift_acc[(sd, sh)], tariff, f["metered_kwh"], f["adjusted_kwh"], f["idle_kwh"])
-        _add_to_acc(
-            shift_machine_acc[(sd, sh)][mid], tariff, f["metered_kwh"], f["adjusted_kwh"], f["idle_kwh"]
-        )
-        cell = machines[mid]["cell"]
-        _add_to_acc(cell_acc[cell], tariff, f["metered_kwh"], f["adjusted_kwh"], f["idle_kwh"])
-        _add_to_acc(machine_acc[mid], tariff, f["metered_kwh"], f["adjusted_kwh"], f["idle_kwh"])
-
     for (sd, sh, mid), cnt in fault_facts.items():
         if not (frm_s <= sd <= to_s) or mid not in allowed:
             continue
@@ -352,31 +411,36 @@ def compute_report(
         cell_faults[machines[mid]["cell"]] += cnt
         machine_faults[mid] += cnt
 
-    # ---- by_shift
+    # ---- by_shift (union of raw/effective buckets, chronological)
     by_shift = []
-    for (sd, sh) in sorted(shift_acc.keys()):
-        acc = shift_acc[(sd, sh)]
-        finished = _finish_acc(acc)
+    shift_keys = sorted(set(eff_d["shift"].keys()) | set(raw_d["shift"].keys()))
+    for sd, sh in shift_keys:
+        finished = _finish_pair(eff_d["shift"][(sd, sh)], raw_d["shift"][(sd, sh)])
         finished.update(
             {
                 "date": sd,
                 "shift": sh,
                 "label": SHIFT_LABELS[sh],
                 "faults": shift_faults.get((sd, sh), 0),
-                "top_wasters": _top_wasters(shift_machine_acc[(sd, sh)], machines, 3),
+                "top_wasters": _top_wasters(eff_d["shift_machine"][(sd, sh)], machines, 3),
             }
         )
         by_shift.append(finished)
 
-    # ---- by_cell
+    # ---- by_cell (always includes each cell in the filter, zero values included)
     cells = sorted({m["cell"] for m in machines.values()})
     if cell_filter:
         cells = [c for c in cells if c == cell_filter]
     by_cell = []
     for c in cells:
-        acc = cell_acc.get(c, _new_acc())
-        finished = _finish_acc(acc)
-        finished.update({"cell": c, "faults": cell_faults.get(c, 0)})
+        finished = _finish_pair(eff_d["cell"].get(c, _new_acc()), raw_d["cell"].get(c, _new_acc()))
+        finished.update(
+            {
+                "cell": c,
+                "faults": cell_faults.get(c, 0),
+                "top_wasters": _top_wasters(eff_d["cell_machine"].get(c, {}), machines, 3),
+            }
+        )
         by_cell.append(finished)
 
     # ---- by_machine (all machines matching filter, busiest first)
@@ -384,8 +448,9 @@ def compute_report(
     for mid, m in machines.items():
         if mid not in allowed:
             continue
-        acc = machine_acc.get(mid, _new_acc())
-        finished = _finish_acc(acc)
+        finished = _finish_pair(
+            eff_d["machine"].get(mid, _new_acc()), raw_d["machine"].get(mid, _new_acc())
+        )
         finished.update(
             {
                 "machine_id": mid,
@@ -398,7 +463,7 @@ def compute_report(
         by_machine.append(finished)
     by_machine.sort(key=lambda x: (-x["kwh"], x["machine_id"]))
 
-    totals = _finish_acc(period)
+    totals = _finish_pair(eff_d["period"], raw_d["period"])
     totals["faults"] = period_faults
     totals["machines_in_filter"] = len(allowed)
 
@@ -415,8 +480,7 @@ def compute_report(
         "by_shift": by_shift,
         "by_cell": by_cell,
         "by_machine": by_machine,
-        "top_wasters_period": _top_wasters(machine_acc, machines, 3),
-        "_readings_count": len(readings),
+        "top_wasters_period": _top_wasters(eff_d["machine"], machines, 3),
     }
 
 
@@ -859,7 +923,8 @@ def _suppressed_spikes(machines: dict, readings: list[Reading]) -> list[dict]:
 def compute_quality(conn) -> dict:
     machines = load_machines(conn)
     assignments = load_assignments(conn)
-    readings = load_readings(conn, assignments)
+    # Data quality describes the raw telemetry as stored; corrections are surfaced separately.
+    readings = load_readings(conn, assignments, apply_adjustments=False)
 
     ok = [r for r in readings if r.status == "ok"]
     faults = [r for r in readings if r.status == "fault"]
@@ -947,6 +1012,8 @@ def compute_quality(conn) -> dict:
             "out_of_order_receipts": len(out_of_order_rows),
             "odometer_resets": len(resets),
             "suppressed_spikes": len(spikes),
+            "adjusted_packets": len(load_adjustment_overrides(conn)),
+            "adjustment_rows": conn.execute("SELECT COUNT(*) AS c FROM manual_adjustments").fetchone()["c"],
         },
         "faults": [_fault_view(r) for r in faults],
         "unmapped": [_fault_view(r) for r in unmapped],
@@ -986,7 +1053,8 @@ def compute_quality(conn) -> dict:
 def list_packets(conn, status_filter: str | None = None, limit: int = 200) -> list[dict]:
     machines = load_machines(conn)
     assignments = load_assignments(conn)
-    readings = load_readings(conn, assignments)
+    raw_readings = load_readings(conn, assignments, apply_adjustments=False)
+    eff_by_id = {r.packet_id: r for r in load_readings(conn, assignments, apply_adjustments=True)}
     ooo: dict[str, bool] = {}
     for row in conn.execute(
         "SELECT packet_id, out_of_order FROM ingest_log WHERE outcome IN ('accepted','fault') ORDER BY id"
@@ -994,11 +1062,13 @@ def list_packets(conn, status_filter: str | None = None, limit: int = 200) -> li
         if row["packet_id"] not in ooo:
             ooo[row["packet_id"]] = bool(row["out_of_order"])
     if status_filter in ("ok", "fault"):
-        readings = [r for r in readings if r.status == status_filter]
-    selected = readings[-limit:]
+        raw_readings = [r for r in raw_readings if r.status == status_filter]
+    selected = raw_readings[-limit:]
     out = []
     for r in selected:
+        eff = eff_by_id.get(r.packet_id, r)
         m = machines.get(r.machine_id) if r.machine_id else None
+        eff_ok = eff.status == "ok"
         out.append(
             {
                 "packet_id": r.packet_id,
@@ -1009,13 +1079,18 @@ def list_packets(conn, status_filter: str | None = None, limit: int = 200) -> li
                 "ts_ist": iso_ist(r.ts),
                 "ts_raw": r.ts_raw,
                 "kw_raw": r.kw_raw,
-                "kw_actual": round(r.kw, 4) if r.kw is not None else None,
+                "kw_actual": round(eff.kw, 4) if (eff_ok and eff.kw is not None) else None,
                 "kwh_total_raw": r.kwh_raw,
+                "kwh_total_effective": eff.eff_kwh_raw if eff_ok else None,
+                "adjusted_kw": eff.adj_kw,
+                "adjusted_kwh": eff.adj_kwh,
+                "has_adjustment": eff.has_adjustment,
                 "ct_multiplier": r.ct_multiplier,
                 "status": r.status,
                 "is_fault": bool(r.is_fault),
+                "effective_ok": eff_ok,
                 "fault_reason": r.fault_reason,
-                "state": machine_state(r.kw, m) if (m and r.status == "ok") else None,
+                "state": machine_state(eff.kw, m) if (m and eff_ok and eff.kw is not None) else None,
                 "out_of_order": ooo.get(r.packet_id, False),
                 "received_at_ist": iso_ist(parse_stored(r.received_at)) if r.received_at else None,
             }
@@ -1090,6 +1165,7 @@ def compute_machines_status(conn) -> dict:
                 "state": state,
                 "kw": round(latest.kw, 3) if latest is not None else None,
                 "kw_raw": latest.kw_raw if latest is not None else None,
+                "has_adjustment": bool(latest.has_adjustment) if latest is not None else False,
                 "meter_id": latest.meter_id if latest is not None else None,
                 "assignment_id": latest.assignment_id if latest is not None else None,
                 "last_packet_id": latest.packet_id if latest is not None else None,
