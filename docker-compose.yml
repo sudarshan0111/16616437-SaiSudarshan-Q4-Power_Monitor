@@ -1,0 +1,23 @@
+services:
+  app:
+    build: .
+    container_name: unit2-power-monitor
+    ports:
+      - "8080:8080"
+    environment:
+      CNC_DB_PATH: /var/lib/cnc/cnc_monitor.db
+      TZ: Asia/Kolkata
+      # INGEST_API_KEY: "change-me"          # optional: require X-Ingest-Key on ingest
+      # OVERLOAD_SUSTAIN_SECONDS: "60"
+      # IDLE_ALERT_MINUTES: "15"
+    volumes:
+      - cnc_data:/var/lib/cnc
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  cnc_data:
