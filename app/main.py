@@ -161,7 +161,7 @@ def load_sample(_: None = Depends(check_ingest_key)):
     if not path.exists():
         raise HTTPException(status_code=500, detail="Bundled sample feed not found")
     try:
-        items = json.loads(path.read_text(encoding="utf-8"))
+        items = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Bundled sample feed unreadable: {exc}")
     if not isinstance(items, list):
@@ -294,9 +294,10 @@ def reports(
     report.pop("_readings_count", None)
     monday, sunday = week_range(frm)
     report["week"] = {
-        "label": iso_week_label(frm) if frm == to else None,
+        "label": iso_week_label(frm),
         "monday": monday.isoformat(),
         "sunday": sunday.isoformat(),
+        "is_full_week": frm == monday and to == sunday,
     }
     report["generated_at_ist"] = iso_ist(now_utc())
     report["default_day"] = default_day.isoformat()

@@ -34,6 +34,11 @@ def r4(x: float) -> float:
     return 0.0 if x == 0 else x
 
 
+def _msg_ts(dt: datetime) -> str:
+    """Human-friendly IST timestamp for alert messages, e.g. '2026-11-10 09:45 IST'."""
+    return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M IST")
+
+
 # --------------------------------------------------------------------------- loading / mapping
 @dataclass(frozen=True)
 class Reading:
@@ -445,7 +450,7 @@ def _overload_candidates(mid: str, m: dict, valid: list[Reading]) -> list[dict]:
                 "message": (
                     f"{mid} sustained overload: peak {max_kw:.2f} kW vs {rated:.2f} kW rated, "
                     f"above rated for {span:.0f} s across {len(run)} readings "
-                    f"({iso_ist(first.ts)} to {iso_ist(last.ts)} IST)."
+                    f"({_msg_ts(first.ts)} to {_msg_ts(last.ts)})."
                 ),
                 "details": {
                     "machine_id": mid,
@@ -504,7 +509,7 @@ def _idle_candidates(mid: str, m: dict, valid: list[Reading]) -> list[dict]:
                 "started_at_utc": fmt_utc(first.ts),
                 "ended_at_utc": fmt_utc(last.ts),
                 "message": (
-                    f"{mid} idle for {span / 60.0:.1f} min ({iso_ist(first.ts)} to {iso_ist(last.ts)} IST) "
+                    f"{mid} idle for {span / 60.0:.1f} min ({_msg_ts(first.ts)} to {_msg_ts(last.ts)}) "
                     f"with spindle/coolant powered on; estimated idle waste {idle_kwh:.3f} kWh / Rs {idle_cost:.2f}."
                 ),
                 "details": {
@@ -545,7 +550,7 @@ def _trip_candidates(mid: str, valid: list[Reading]) -> list[dict]:
                         "ended_at_utc": fmt_utc(p2.ts),
                         "message": (
                             f"Possible breaker trip on {mid} ({p2.meter_id}): kwh_total dropped from "
-                            f"{k1:.2f} to {k2:.2f} between {iso_ist(p1.ts)} and {iso_ist(p2.ts)} IST; "
+                            f"{k1:.2f} to {k2:.2f} between {_msg_ts(p1.ts)} and {_msg_ts(p2.ts)}; "
                             f"odometer restarted from 0, interval energy {k2:.2f} kWh."
                         ),
                         "details": {
@@ -597,11 +602,11 @@ def _fault_candidates(mid: str, m: dict, rs: list[Reading]) -> list[dict]:
             raw_desc += f", +{len(run) - 3} more"
         msg = (
             f"Meter fault on {mid} ({', '.join(meter_ids)}), {len(run)} packet(s) starting "
-            f"{iso_ist(first.ts)} IST: {raw_desc}. Raw packet retained; excluded from energy/cost reports."
+            f"{_msg_ts(first.ts)}: {raw_desc}. Raw packet retained; excluded from energy/cost reports."
         )
-        if last_valid_info:
+        if last_valid_info and last_valid is not None:
             msg += (
-                f" Last known state: {last_valid_info['state']} at {last_valid_info['ts_ist']} IST "
+                f" Last known state: {last_valid_info['state']} at {_msg_ts(last_valid.ts)} "
                 f"({last_valid_info['packet_id']})."
             )
         out.append(

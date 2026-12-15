@@ -194,24 +194,37 @@ async function refreshOpenCount() {
 }
 
 async function loadDashboard(silent = false) {
-  if (!state.loading) state.error = null;
-  if (!silent) { state.loading = true; render(); }
+  if (!silent) {
+    state.loading = true;
+    state.error = null;
+    render();
+  }
   try {
     const [dash, dayReport, openRes] = await Promise.all([
       api('/api/machines'),
       api('/api/reports'),
       api('/api/alerts?status=open'),
     ]);
+    const changed = !state.dash
+      || JSON.stringify(dash) !== JSON.stringify(state.dash)
+      || JSON.stringify(dayReport) !== JSON.stringify(state.dashReport)
+      || openRes.alerts.length !== state.openCount;
     state.dash = dash;
     state.machinesList = dash.machines;
     state.dashReport = dayReport;
     state.openCount = openRes.alerts.length;
     state.error = null;
+    state.loading = false;
+    // Background polling only re-renders when something actually changed, so it never
+    // swallows clicks, focus or half-typed text.
+    if (!silent || changed) render();
   } catch (e) {
-    if (state.user) state.error = e.message;
+    if (!silent && state.user) {
+      state.error = e.message;
+      state.loading = false;
+      render();
+    }
   }
-  state.loading = false;
-  render();
 }
 
 async function loadAlerts() {
@@ -492,8 +505,9 @@ function renderDashboard() {
   for (const cell of ['C1', 'C2', 'C3']) {
     const list = d.machines.filter((m) => m.cell === cell);
     if (!list.length) continue;
+    const types = [...new Set(list.map((x) => x.machine_type))].join(', ');
     cellsHtml += `<section class="cell-block">
-      <div class="section-head"><h2>Cell ${cell}</h2><span class="side">${list.length} machines · ${esc(list[0].machine_type)}${new Set(list.map((x) => x.machine_type)).size > 1 ? ' +' : ''}</span></div>
+      <div class="section-head"><h2>Cell ${cell}</h2><span class="side">${list.length} machines · ${esc(types)}</span></div>
       <div class="machine-grid">${list.map(machineCard).join('')}</div>
     </section>`;
   }
